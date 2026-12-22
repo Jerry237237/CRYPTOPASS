@@ -308,9 +308,9 @@ class RegisterScreen(Screen):
 
     def _header(self, title):
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("", height=48, font_size=20, icon="arrow-left")
+        back = create_button("Retour", height=48, font_size=14, icon="arrow-left")
         back.size_hint_x = None
-        back.width = dp(60)
+        back.width = dp(110)
         back.bind(on_release=self.go_back)
         header.add_widget(back)
         label = create_label(title, 19, bold=True, halign="left")
@@ -342,9 +342,9 @@ class LoginScreen(Screen):
         root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(12))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("", height=48, font_size=20, icon="arrow-left")
+        back = create_button("Retour", height=48, font_size=14, icon="arrow-left")
         back.size_hint_x = None
-        back.width = dp(60)
+        back.width = dp(110)
         back.bind(on_release=lambda *_: setattr(self.manager, "current", "welcome"))
         header.add_widget(back)
         label = create_label("Verrou local", 19, bold=True, halign="left")
@@ -422,7 +422,7 @@ class AccountCard(BoxLayout):
         self.spacing = dp(8)
         self.size_hint = (None, None)
         self.width = dp(width_dp)
-        self.height = dp(156)
+        self.height = dp(200)
         self.last_counter = None
 
         colors = theme_colors()
@@ -446,19 +446,6 @@ class AccountCard(BoxLayout):
         badge.width = dp(110)
         top.add_widget(badge)
 
-        btn_copy = create_glyph_button("content-copy", height=26,
-                                       font_size=15)
-        btn_copy.size_hint = (None, 1)
-        btn_copy.width = dp(34)
-        btn_copy.bind(on_release=lambda *_: self._copy_code())
-        top.add_widget(btn_copy)
-
-        btn_delete = create_glyph_button("delete", height=26,
-                                         font_size=15)
-        btn_delete.size_hint = (None, 1)
-        btn_delete.width = dp(34)
-        btn_delete.bind(on_release=lambda *_: self.on_delete(self.account))
-        top.add_widget(btn_delete)
         self.add_widget(top)
 
         self.lbl_code = Label(
@@ -473,6 +460,18 @@ class AccountCard(BoxLayout):
         self.lbl_meta = create_label("", 12, color_key="GREY", halign="left")
         self.lbl_meta.height = dp(18)
         self.add_widget(self.lbl_meta)
+
+        actions = BoxLayout(size_hint=(1, None), height=dp(34),
+                            spacing=dp(8))
+        btn_copy = create_button("Copier", height=34, font_size=12,
+                                 icon="content-copy")
+        btn_copy.bind(on_release=lambda *_: self._copy_code())
+        actions.add_widget(btn_copy)
+        btn_delete = create_button("Supprimer", height=34, font_size=12,
+                                   icon="delete")
+        btn_delete.bind(on_release=lambda *_: self.on_delete(self.account))
+        actions.add_widget(btn_delete)
+        self.add_widget(actions)
 
         self.refresh(force=True)
 
@@ -521,35 +520,33 @@ class VaultScreen(Screen):
         title.size_hint_x = 1
         appbar.add_widget(title)
 
-        btn_bench = create_button("Bench", height=46, font_size=12,
-                                  icon="speedometer")
-        btn_bench.size_hint_x = None
-        btn_bench.width = dp(88)
-        btn_bench.bind(on_release=lambda *_: setattr(self.manager, "current",
-                                                     "algorithms"))
-        appbar.add_widget(btn_bench)
-
-        btn_verifier = create_button("Vérif.", height=46, font_size=12,
-                                     icon="shield-check")
-        btn_verifier.size_hint_x = None
-        btn_verifier.width = dp(88)
-        btn_verifier.bind(on_release=lambda *_: setattr(self.manager, "current",
-                                                        "verifier"))
-        appbar.add_widget(btn_verifier)
-
-        btn_theme = create_button("", height=46, font_size=17,
+        btn_theme = create_button("Thème", height=46, font_size=12,
                                   icon="theme-light-dark")
         btn_theme.size_hint_x = None
-        btn_theme.width = dp(44)
+        btn_theme.width = dp(104)
         btn_theme.bind(on_release=self.toggle_theme)
         appbar.add_widget(btn_theme)
-
-        btn_lock = create_button("", height=46, font_size=17, icon="lock")
-        btn_lock.size_hint_x = None
-        btn_lock.width = dp(44)
-        btn_lock.bind(on_release=self.lock_app)
-        appbar.add_widget(btn_lock)
         self.root_layout.add_widget(appbar)
+
+        actions_row = BoxLayout(size_hint=(1, None), height=dp(48),
+                                spacing=dp(8))
+        btn_bench = create_button("Comparer", height=46, font_size=13,
+                                  icon="speedometer")
+        btn_bench.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                     "algorithms"))
+        actions_row.add_widget(btn_bench)
+
+        btn_verifier = create_button("Vérifier", height=46, font_size=13,
+                                     icon="shield-check")
+        btn_verifier.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                        "verifier"))
+        actions_row.add_widget(btn_verifier)
+
+        btn_lock = create_button("Verrouiller", height=46, font_size=13,
+                                 icon="lock")
+        btn_lock.bind(on_release=self.lock_app)
+        actions_row.add_widget(btn_lock)
+        self.root_layout.add_widget(actions_row)
 
         search_row = BoxLayout(size_hint=(1, None), height=dp(46),
                                spacing=dp(8))
@@ -570,20 +567,17 @@ class VaultScreen(Screen):
         self.root_layout.add_widget(scroll)
 
         self.lbl_empty = create_label(
-            "Aucun compte.\nAjoutez-en un avec le bouton +", 15, color_key="GREY")
+            "Aucun compte pour l'instant.\n"
+            "Utilisez « Ajouter un compte » ci-dessous.",
+            15, color_key="GREY")
         self.root_layout.add_widget(self.lbl_empty)
 
-        self.btn_add = create_button("", height=dp(62), font_size=28,
-                                     accent=True, icon="plus")
-        self.btn_add.size_hint = (None, None)
-        self.btn_add.width = dp(62)
-        self.btn_add.pos_hint = {"right": 0.96}
+        self.btn_add = create_button("Ajouter un compte", height=dp(56),
+                                     font_size=15, accent=True,
+                                     icon="plus")
         self.btn_add.bind(on_release=self.open_add_sheet)
-
-        overlay = FloatLayout()
-        overlay.add_widget(self.root_layout)
-        overlay.add_widget(self.btn_add)
-        self.add_widget(overlay)
+        self.root_layout.add_widget(self.btn_add)
+        self.add_widget(self.root_layout)
 
         self.cards = []
         self._tick_event = None
@@ -614,7 +608,8 @@ class VaultScreen(Screen):
             self.cards.append(card)
             self.list_container.add_widget(card)
 
-        self.lbl_empty.text = ("Aucun compte.\nAjoutez-en un avec le bouton +"
+        self.lbl_empty.text = ("Aucun compte pour l'instant.\nUtilisez "
+                               "« Ajouter un compte » ci-dessous."
                                if not self.cards else "")
         self.apply_filter(self.field_search.text)
 
@@ -622,11 +617,11 @@ class VaultScreen(Screen):
         visible = 0
         for card in self.cards:
             shown = card.match_filter(query)
-            card.height = dp(156) if shown else 0
+            card.height = dp(200) if shown else 0
             card.opacity = 1 if shown else 0
             if shown:
                 visible += 1
-        self.list_container.height = visible * dp(168)
+        self.list_container.height = visible * dp(212)
 
     def confirm_delete(self, account):
         content = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(12))
@@ -700,9 +695,9 @@ class AddAccountScreen(Screen):
         root = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(10))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("", height=48, font_size=20, icon="arrow-left")
+        back = create_button("Retour", height=48, font_size=14, icon="arrow-left")
         back.size_hint_x = None
-        back.width = dp(60)
+        back.width = dp(110)
         back.bind(on_release=lambda *_: setattr(self.manager, "current", "vault"))
         header.add_widget(back)
         label = create_label("Saisir les détails du compte", 18, bold=True,
@@ -736,7 +731,8 @@ class AddAccountScreen(Screen):
         root.add_widget(self.status)
         root.add_widget(Label(size_hint=(1, 1)))
 
-        self.btn_add = create_button("Ajouter", accent=True, icon="plus")
+        self.btn_add = create_button("Ajouter au coffre", accent=True,
+                                     icon="plus")
         self.btn_add.bind(on_release=self.on_add)
         root.add_widget(self.btn_add)
         self.add_widget(root)
@@ -798,9 +794,9 @@ class ScannerScreen(Screen):
         root = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(10))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("", height=48, font_size=20, icon="arrow-left")
+        back = create_button("Retour", height=48, font_size=14, icon="arrow-left")
         back.size_hint_x = None
-        back.width = dp(60)
+        back.width = dp(110)
         back.bind(on_release=lambda *_: self.manager.current and
                   setattr(self.manager, "current", "vault"))
         header.add_widget(back)
@@ -875,8 +871,9 @@ class ScannerScreen(Screen):
         layout = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
         layout.add_widget(chooser)
         btns = BoxLayout(size_hint=(1, None), height=dp(46), spacing=dp(8))
-        btn_cancel = create_button("Annuler")
-        btn_pick = create_button("Choisir", accent=True)
+        btn_cancel = create_button("Annuler", icon="close")
+        btn_pick = create_button("Choisir cette image", accent=True,
+                                 icon="check")
         btns.add_widget(btn_cancel)
         btns.add_widget(btn_pick)
         layout.add_widget(btns)
@@ -935,9 +932,9 @@ class VerifierScreen(Screen):
         root.bind(minimum_height=root.setter("height"))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("", height=48, font_size=20, icon="arrow-left")
+        back = create_button("Retour", height=48, font_size=14, icon="arrow-left")
         back.size_hint_x = None
-        back.width = dp(60)
+        back.width = dp(110)
         back.bind(on_release=lambda *_: setattr(self.manager, "current", "vault"))
         header.add_widget(back)
         label = create_label("Simulateur serveur", 18, bold=True, halign="left")
@@ -981,15 +978,18 @@ class VerifierScreen(Screen):
         self.field_code = create_input("Code à 6 chiffres", height=46)
         root.add_widget(self.field_code)
 
-        btns = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
-        self.btn_verify = create_button("Vérifier", accent=True,
+        self.btn_verify = create_button("Vérifier le code", accent=True,
                                         icon="check")
         self.btn_verify.bind(on_release=self.on_verify)
-        self.btn_expired = create_button("Code expiré", icon="timer")
+        root.add_widget(self.btn_verify)
+
+        btns = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
+        self.btn_expired = create_button("Tester un code expiré",
+                                         icon="timer")
         self.btn_expired.bind(on_release=self.on_test_expired)
-        self.btn_scenarios = create_button("Scénarios", icon="test-tube")
+        self.btn_scenarios = create_button("Scénarios de test",
+                                           icon="test-tube")
         self.btn_scenarios.bind(on_release=self.on_run_scenarios)
-        btns.add_widget(self.btn_verify)
         btns.add_widget(self.btn_expired)
         btns.add_widget(self.btn_scenarios)
         root.add_widget(btns)
@@ -1309,10 +1309,10 @@ class AlgorithmsScreen(Screen):
 
         header = BoxLayout(size_hint=(1, None), height=dp(52),
                            spacing=dp(8))
-        back = create_button("", height=48, font_size=20,
-                             icon="arrow-left")
+        back = create_button("Retour", height=48, font_size=14,
+                      icon="arrow-left")
         back.size_hint_x = None
-        back.width = dp(60)
+        back.width = dp(110)
         back.bind(on_release=lambda *_: setattr(self.manager, "current",
                                                 "vault"))
         header.add_widget(back)
