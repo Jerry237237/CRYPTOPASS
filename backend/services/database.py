@@ -1,7 +1,10 @@
 import os
 
+from dotenv import load_dotenv
 from pymongo import MongoClient, ASCENDING, DESCENDING
 from pymongo.errors import PyMongoError
+
+load_dotenv()
 
 
 # Configuration de MongoDB

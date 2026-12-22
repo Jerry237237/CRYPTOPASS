@@ -6,9 +6,13 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from backend.services.user_service import create_user
 from backend.services.database import db
 from backend.services.security import verify_password
-from backend.services.token_service import create_access_token
+from backend.services.token_service import (
+    create_access_token,
+    create_preauth_token,
+)
 from backend.services.auth_service import get_current_user
 from backend.services.rate_limiter import limiter
+from backend.services.history_service import log_auth_event
 
 
 router = APIRouter(tags=["Utilisateurs"])
@@ -77,6 +81,14 @@ def login_user(request: Request, data: LoginRequest):
         data.password,
         user["password_hash"]
     ):
+        if user:
+            log_auth_event(
+                str(user["_id"]),
+                "mot_de_passe",
+                False,
+                "identifiants_incorrects"
+            )
+
         raise HTTPException(
             status_code=401,
             detail="Identifiant ou mot de passe incorrect."
@@ -88,7 +100,27 @@ def login_user(request: Request, data: LoginRequest):
             detail="Ce compte est désactivé."
         )
 
+    # Deuxième étape d'authentification : le mot de passe seul ne suffit pas.
+    if user.get("totp_enabled"):
+        return {
+            "message": "Mot de passe accepté. Saisissez votre code OTP.",
+            "2fa_required": True,
+            "pre_auth_token": create_preauth_token(str(user["_id"])),
+            "expires_in": 300,
+            "user": {
+                "username": user["username"],
+                "email": user["email"]
+            }
+        }
+
     token = create_access_token(str(user["_id"]))
+
+    log_auth_event(
+        str(user["_id"]),
+        "mot_de_passe",
+        True,
+        "connexion"
+    )
 
     return {
         "message": "Connexion réussie.",
@@ -111,6 +143,7 @@ def get_my_profile(current_user: dict = Depends(get_current_user)):
             "username": current_user["username"],
             "email": current_user["email"],
             "status": current_user["status"],
-            "role": current_user["role"]
+            "role": current_user["role"],
+            "totp_enabled": bool(current_user.get("totp_enabled"))
         }
     }

@@ -1,649 +1,1148 @@
-import os
+"""LARACRYPT — Authenticator 2FA hors ligne.
+
+Simulation d'une application d'authentification à deux facteurs (type
+Google Authenticator) entièrement hors ligne :
+
+  Module 1 — AuthLock            : verrouillage local (inscription /
+                                   connexion e-mail ou nom d'utilisateur)
+  Module 2 — AuthenticatorVault  : comptes enrôlés et codes 6 chiffres
+                                   renouvelés toutes les 30 secondes,
+                                   dérivés de RSA, ElGamal ou du sac à
+                                   dos de Merkle-Hellman
+  Module 3 — QRBridge            : génération et lecture de QR codes
+                                   d'enrôlement (repli : saisie manuelle)
+  Module 4 — ServerVerifier      : simulateur de service distant qui
+                                   enrôle et vérifie les codes
+
+Persistance : SQLite locale (aucun serveur, aucune base distante).
+"""
+
 import json
-from pathlib import Path
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.uix.screenmanager import ScreenManager, Screen, NoTransition
+from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.image import Image
-from kivy.uix.label import Label
 from kivy.uix.button import Button
+from kivy.uix.filechooser import FileChooserIconView
+from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.image import AsyncImage, Image
+from kivy.uix.label import Label
+from kivy.uix.popup import Popup
+from kivy.uix.screenmanager import ScreenManager, Screen
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
-from kivy.metrics import dp
+from kivy.graphics import Color, RoundedRectangle
 
-from mobile.services.api_service import ApiService
+from mobile.db import AppDatabase
+from mobile import otp_engine
+from mobile import qr_bridge
+
+ALGO_LABELS = {
+    "RSA": "RSA",
+    "ELGAMAL": "ElGamal",
+    "KNAPSACK": "Merkle-Hellman",
+}
+
+THEMES = {
+    "clair": {
+        "BACKGROUND": (0.955, 0.965, 0.975, 1),
+        "CARD": (1, 1, 1, 1),
+        "FIELD": (0.90, 0.92, 0.95, 1),
+        "TEXT": (0.13, 0.15, 0.20, 1),
+        "GREY": (0.45, 0.50, 0.58, 1),
+    },
+    "sombre": {
+        "BACKGROUND": (0.07, 0.08, 0.11, 1),
+        "CARD": (0.14, 0.16, 0.21, 1),
+        "FIELD": (0.18, 0.20, 0.26, 1),
+        "TEXT": (0.92, 0.93, 0.96, 1),
+        "GREY": (0.65, 0.68, 0.74, 1),
+    },
+}
+
+ACCENTS = {
+    "clair": (0.10, 0.45, 0.91, 1),
+    "sombre": (0.29, 0.56, 0.95, 1),
+}
+
+STATUS_OK = (0.20, 0.65, 0.35, 1)
+STATUS_ERROR = (0.85, 0.25, 0.25, 1)
+
+_current_theme = {"mode": "clair"}
 
 
-# IDENTITÉ VISUELLE
-BLACK = (0.025, 0.025, 0.03, 1)
-GOLD = (0.83, 0.65, 0.25, 1)
-WHITE = (1, 1, 1, 1)
-GREY = (0.65, 0.65, 0.65, 1)
+def theme_colors():
+    return THEMES[_current_theme["mode"]]
 
 
-def create_button(text):
-    return Button(
-        text=f"[b]{text}[/b]",
-        markup=True,
-        font_size="16sp",
-        color=BLACK,
-        background_normal="",
-        background_color=GOLD,
+def accent_color():
+    return ACCENTS[_current_theme["mode"]]
+
+
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "mobile", "assets")
+
+
+# ----------------------------------------------------------------------
+# Widgets de base
+# ----------------------------------------------------------------------
+
+def create_button(text, height=52, font_size=16, accent=False):
+    colors = theme_colors()
+    btn = Button(
+        text=text,
         size_hint=(1, None),
-        height=dp(55)
+        height=dp(height),
+        font_size=sp(font_size),
+        bold=accent,
+        background_normal="",
+        background_down="",
+        background_color=(0, 0, 0, 0),
+        color=(1, 1, 1, 1) if accent else colors["TEXT"],
     )
 
+    def paint(widget, *args):
+        widget.canvas.clear()
+        with widget.canvas:
+            Color(*(accent_color() if accent else colors["CARD"]))
+            RoundedRectangle(pos=widget.pos, size=widget.size, radius=[dp(height / 2)])
 
-def create_input(hint, password=False):
+    btn.bind(pos=paint, size=paint)
+    return btn
+
+
+def create_input(hint, password=False, height=52):
+    colors = theme_colors()
     return TextInput(
         hint_text=hint,
         password=password,
         multiline=False,
-        font_size="15sp",
         size_hint=(1, None),
-        height=dp(52),
-        padding=[dp(12), dp(15)],
+        height=dp(height),
+        font_size=sp(16),
         background_normal="",
         background_active="",
-        background_color=(0.12, 0.12, 0.13, 1),
-        foreground_color=WHITE,
-        hint_text_color=GREY,
-        cursor_color=GOLD
+        background_color=colors["FIELD"],
+        foreground_color=colors["TEXT"],
+        cursor_color=accent_color(),
+        hint_text_color=colors["GREY"],
+        padding=[dp(14), dp(14), dp(14), dp(14)],
+        write_tab=False,
     )
+
+
+def create_label(text, font_size=16, bold=False, color_key="TEXT", halign="center"):
+    colors = theme_colors()
+    lines = text.count("\n") + 1
+    label = Label(
+        text=text,
+        font_size=sp(font_size),
+        bold=bold,
+        color=colors[color_key],
+        halign=halign,
+        valign="middle",
+        size_hint=(1, None),
+        height=dp(int(font_size * 1.35) * lines + 12),
+    )
+    label.bind(width=lambda w, width: setattr(w, "text_size", (width, None)))
+    return label
 
 
 def create_status():
-    return Label(
-        text="",
-        font_size="13sp",
-        color=GOLD,
-        size_hint=(1, None),
-        height=dp(48)
+    label = create_label("", 14, color_key="GREY")
+    label.height = dp(36)
+    return label
+
+
+def section_title(text):
+    return create_label(text, 14, bold=True, color_key="GREY", halign="left")
+
+
+def logo_image(size_dp):
+    return Image(
+        source=os.path.join(ASSETS_DIR, "logo_laracrypt.jpg"),
+        size_hint=(None, None),
+        size=(dp(size_dp), dp(size_dp)),
+        pos_hint={"center_x": 0.5},
     )
 
 
-# ÉCRAN 1 : ACCUEIL
-class HomeScreen(Screen):
+# ----------------------------------------------------------------------
+# Tâches asynchrones (génération de clés, enrôlement QR)
+# ----------------------------------------------------------------------
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        layout = BoxLayout(
-            orientation="vertical",
-            padding=[dp(25), dp(35), dp(25), dp(35)],
-            spacing=dp(20)
-        )
-
-        layout.add_widget(Image(
-            source="mobile/assets/logo_laracrypt.jpg",
-            size_hint=(1, 0.55),
-            fit_mode="contain"
-        ))
-
-        layout.add_widget(Label(
-            text="[b]LARACRYPT[/b]",
-            markup=True,
-            font_size="32sp",
-            color=GOLD,
-            size_hint=(1, 0.12)
-        ))
-
-        layout.add_widget(Label(
-            text="La sécurité numérique, repensée.",
-            font_size="15sp",
-            color=WHITE,
-            size_hint=(1, 0.10)
-        ))
-
-        layout.add_widget(BoxLayout())
-
-        button = create_button("COMMENCER")
-        button.bind(
-            on_release=lambda instance:
-            setattr(self.manager, "current", "welcome")
-        )
-        layout.add_widget(button)
-
-        layout.add_widget(Label(
-            text="LARACRYPT • DIGITAL SECURITY",
-            font_size="10sp",
-            color=GREY,
-            size_hint=(1, 0.10)
-        ))
-
-        self.add_widget(layout)
+class Task:
+    def __init__(self):
+        self.result = None
+        self.error = None
 
 
-# ÉCRAN 2 : BIENVENUE
+# ----------------------------------------------------------------------
+# Module 1 — AuthLock : écrans de verrouillage local
+# ----------------------------------------------------------------------
+
 class WelcomeScreen(Screen):
-
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        colors = theme_colors()
+        root = BoxLayout(orientation="vertical", padding=dp(32), spacing=dp(14))
 
-        layout = BoxLayout(
-            orientation="vertical",
-            padding=[dp(25), dp(35), dp(25), dp(35)],
-            spacing=dp(22)
+        root.add_widget(Label(size_hint=(1, 0.8)))
+        root.add_widget(logo_image(150))
+
+        root.add_widget(create_label("Bienvenue dans\nLARACRYPT", 28, bold=True))
+        root.add_widget(create_label(
+            "Simulateur 2FA : RSA, Merkle-Hellman\n& ElGamal", 15, color_key="GREY"))
+
+        root.add_widget(Label(size_hint=(1, 1)))
+
+        self.btn_start = create_button("Commencer", accent=True)
+        self.btn_start.bind(on_release=self.on_start)
+        root.add_widget(self.btn_start)
+
+        self.btn_guest = create_button("Utiliser sans compte", height=44, font_size=14)
+        self.btn_guest.bind(on_release=self.on_guest)
+        root.add_widget(self.btn_guest)
+
+        root.add_widget(Label(size_hint=(1, 0.5)))
+        self.add_widget(root)
+
+    def on_pre_enter(self, *args):
+        self.btn_start.text = (
+            "Se connecter" if App.get_running_app().db.has_users() else "Commencer"
         )
 
-        layout.add_widget(Image(
-            source="mobile/assets/logo_laracrypt.jpg",
-            size_hint=(1, 0.42),
-            fit_mode="contain"
-        ))
-
-        layout.add_widget(Label(
-            text="[b]BIENVENUE[/b]",
-            markup=True,
-            font_size="28sp",
-            color=GOLD,
-            size_hint=(1, 0.12)
-        ))
-
-        layout.add_widget(Label(
-            text="Votre sécurité, votre identité numérique.",
-            font_size="15sp",
-            color=WHITE,
-            size_hint=(1, 0.12)
-        ))
-
-        layout.add_widget(BoxLayout())
-
-        login = create_button("SE CONNECTER")
-        login.bind(
-            on_release=lambda instance:
-            setattr(self.manager, "current", "login")
-        )
-        layout.add_widget(login)
-
-        register = Button(
-            text="[b]CRÉER UN COMPTE[/b]",
-            markup=True,
-            font_size="16sp",
-            color=GOLD,
-            background_normal="",
-            background_color=(0, 0, 0, 0),
-            size_hint=(1, None),
-            height=dp(55)
-        )
-        register.bind(
-            on_release=lambda instance:
-            setattr(self.manager, "current", "register")
-        )
-        layout.add_widget(register)
-
-        back = Button(
-            text="RETOUR",
-            font_size="13sp",
-            color=GREY,
-            background_normal="",
-            background_color=(0, 0, 0, 0),
-            size_hint=(1, None),
-            height=dp(40)
-        )
-        back.bind(
-            on_release=lambda instance:
-            setattr(self.manager, "current", "home")
-        )
-        layout.add_widget(back)
-
-        self.add_widget(layout)
-
-
-# ÉCRAN 3 : CRÉATION DE COMPTE
-class RegisterScreen(Screen):
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        layout = BoxLayout(
-            orientation="vertical",
-            padding=[dp(25), dp(25), dp(25), dp(25)],
-            spacing=dp(13)
-        )
-
-        layout.add_widget(Label(
-            text="[b]CRÉER UN COMPTE[/b]",
-            markup=True,
-            font_size="25sp",
-            color=GOLD,
-            size_hint=(1, 0.14)
-        ))
-
-        layout.add_widget(Label(
-            text="Rejoignez l'univers LARACRYPT",
-            font_size="14sp",
-            color=WHITE,
-            size_hint=(1, 0.08)
-        ))
-
-        self.username = create_input("Nom d'utilisateur")
-        layout.add_widget(self.username)
-
-        self.email = create_input("Adresse e-mail")
-        layout.add_widget(self.email)
-
-        self.password = create_input("Mot de passe", password=True)
-        layout.add_widget(self.password)
-
-        self.confirm_password = create_input(
-            "Confirmer le mot de passe",
-            password=True
-        )
-        layout.add_widget(self.confirm_password)
-
-        self.status = create_status()
-        layout.add_widget(self.status)
-
-        self.create_button = create_button("S'INSCRIRE")
-        self.create_button.bind(on_release=self.create_account)
-        layout.add_widget(self.create_button)
-
-        back = Button(
-            text="RETOUR",
-            color=GREY,
-            background_normal="",
-            background_color=(0, 0, 0, 0),
-            size_hint=(1, None),
-            height=dp(45)
-        )
-        back.bind(
-            on_release=lambda instance:
-            setattr(self.manager, "current", "welcome")
-        )
-        layout.add_widget(back)
-
-        self.add_widget(layout)
-
-    def create_account(self, instance):
-
-        username = self.username.text.strip()
-        email = self.email.text.strip()
-        password = self.password.text
-        confirmation = self.confirm_password.text
-
-        if not username or not email or not password or not confirmation:
-            self.status.text = "Tous les champs sont obligatoires."
-            return
-
-        if len(username) < 3:
-            self.status.text = "3 caractères minimum pour le nom."
-            return
-
-        if "@" not in email or "." not in email.split("@")[-1]:
-            self.status.text = "Adresse e-mail invalide."
-            return
-
-        if len(password) < 8:
-            self.status.text = "8 caractères minimum pour le mot de passe."
-            return
-
-        if password != confirmation:
-            self.status.text = "Les mots de passe ne correspondent pas."
-            return
-
-        self.create_button.disabled = True
-        self.status.text = "Création du compte en cours..."
-
-        app = App.get_running_app()
-
-        app.run_async(
-            lambda: app.api.register(username, email, password),
-            self.on_register_result
-        )
-
-    def on_register_result(self, future):
-
-        self.create_button.disabled = False
-
-        try:
-            success, result = future.result()
-        except Exception:
-            self.status.text = "Une erreur inattendue est survenue."
-            return
-
-        if success:
-            self.status.text = "Compte créé avec succès !"
-
-            self.password.text = ""
-            self.confirm_password.text = ""
-
-            login_screen = self.manager.get_screen("login")
-            login_screen.identifier.text = self.username.text.strip()
-
+    def on_start(self, instance):
+        if App.get_running_app().db.has_users():
             self.manager.current = "login"
-
         else:
-            self.status.text = str(result)
+            self.manager.current = "register"
+
+    def on_guest(self, instance):
+        App.get_running_app().enter_vault()
 
 
-# ÉCRAN 4 : CONNEXION
-class LoginScreen(Screen):
-
+class RegisterScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(12))
 
-        layout = BoxLayout(
-            orientation="vertical",
-            padding=dp(25),
-            spacing=dp(15)
-        )
+        header = self._header("Créer le verrou local")
+        root.add_widget(header)
 
-        layout.add_widget(Label(
-            text="[b]SE CONNECTER[/b]",
-            markup=True,
-            font_size="26sp",
-            color=GOLD
-        ))
-
-        self.identifier = create_input("Nom d'utilisateur ou e-mail")
-        layout.add_widget(self.identifier)
-
-        self.password = create_input("Mot de passe", password=True)
-        layout.add_widget(self.password)
-
+        self.field_email = create_input("Adresse e-mail")
+        self.field_username = create_input("Nom d'utilisateur")
+        self.field_password = create_input("Mot de passe", password=True)
+        self.field_confirm = create_input("Confirmer le mot de passe", password=True)
         self.status = create_status()
-        layout.add_widget(self.status)
 
-        self.login_button = create_button("SE CONNECTER")
-        self.login_button.bind(on_release=self.login)
-        layout.add_widget(self.login_button)
+        for widget in (self.field_email, self.field_username,
+                       self.field_password, self.field_confirm):
+            root.add_widget(widget)
+        root.add_widget(self.status)
+        root.add_widget(Label(size_hint=(1, 1)))
 
-        back = Button(
-            text="RETOUR",
-            color=GREY,
-            background_normal="",
-            background_color=(0, 0, 0, 0),
-            size_hint=(1, None),
-            height=dp(45)
-        )
-        back.bind(
-            on_release=lambda instance:
-            setattr(self.manager, "current", "welcome")
-        )
-        layout.add_widget(back)
+        btn = create_button("Créer le compte", accent=True)
+        btn.bind(on_release=self.on_submit)
+        root.add_widget(btn)
+        self.add_widget(root)
 
-        self.add_widget(layout)
+    def _header(self, title):
+        header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        back = create_button("←", height=48, font_size=20)
+        back.size_hint_x = None
+        back.width = dp(60)
+        back.bind(on_release=self.go_back)
+        header.add_widget(back)
+        label = create_label(title, 19, bold=True, halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        return header
 
-    def login(self, instance):
-
-        identifier = self.identifier.text.strip()
-        password = self.password.text
-
-        if not identifier or not password:
-            self.status.text = "Remplissez tous les champs."
-            return
-
-        self.login_button.disabled = True
-        self.status.text = "Connexion en cours..."
-
-        app = App.get_running_app()
-
-        app.run_async(
-            lambda: app.api.login(identifier, password),
-            self.on_login_result
-        )
-
-    def on_login_result(self, future):
-
-        self.login_button.disabled = False
-
-        try:
-            success, result = future.result()
-        except Exception:
-            self.status.text = "Une erreur inattendue est survenue."
-            return
-
-        if success:
-            token = result.get("access_token")
-            user = result.get("user", {})
-
-            if not token or not user.get("id"):
-                self.status.text = "Réponse du serveur invalide."
-                return
-
-            app = App.get_running_app()
-
-            try:
-                app.save_session(token, user)
-            except OSError:
-                self.status.text = "Impossible de sauvegarder la session."
-                return
-
-            self.password.text = ""
-            app.show_dashboard(user)
-
-        else:
-            error_message = str(result)
-
-            if ("429" in error_message or "Rate limit exceeded" in error_message or "Trop de tentatives" in error_message):
-                self.status.text = (
-                    "Trop de tentatives de connexion.\n"
-                    "Veuillez patienter 3 minutes avant de réessayer."
-                )
-
-            elif "401" in error_message or "incorrect" in error_message.lower():
-                self.status.text = "Identifiant ou mot de passe incorrect."
-
-            elif "403" in error_message:
-                self.status.text = "Votre compte est désactivé."
-
-            elif "inaccessible" in error_message.lower():
-                self.status.text = "Serveur inaccessible. Réessayez plus tard."
-
-            else:
-                self.status.text = "Une erreur est survenue. Réessayez."
-
-# ÉCRAN 5 : ESPACE PERSONNEL
-class DashboardScreen(Screen):
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        self.layout = BoxLayout(
-            orientation="vertical",
-            padding=dp(25),
-            spacing=dp(20)
-        )
-
-        self.layout.add_widget(Image(
-            source="mobile/assets/logo_laracrypt.jpg",
-            size_hint=(1, 0.35),
-            fit_mode="contain"
-        ))
-
-        self.title_label = Label(
-            text="[b]MON ESPACE[/b]",
-            markup=True,
-            font_size="27sp",
-            color=GOLD
-        )
-        self.layout.add_widget(self.title_label)
-
-        self.user_label = Label(
-            text="",
-            font_size="16sp",
-            color=WHITE
-        )
-        self.layout.add_widget(self.user_label)
-
-        self.layout.add_widget(Label(
-            text="Bienvenue dans votre espace sécurisé LARACRYPT.",
-            font_size="14sp",
-            color=GREY
-        ))
-
-        self.layout.add_widget(BoxLayout())
-
-        logout = create_button("SE DÉCONNECTER")
-        logout.bind(on_release=self.logout)
-        self.layout.add_widget(logout)
-
-        self.add_widget(self.layout)
-
-    def display_user(self, user):
-        self.user_label.text = (
-            f"Utilisateur : {user.get('username', '')}\n"
-            f"E-mail : {user.get('email', '')}"
-        )
-
-    def logout(self, instance):
-        app = App.get_running_app()
-        app.clear_session()
+    def go_back(self, *_):
         self.manager.current = "welcome"
 
-
-# APPLICATION PRINCIPALE
-class LARACRYPTApp(App):
-
-    def build(self):
-
-        Window.clearcolor = BLACK
-        Window.size = (400, 750)
-        self.title = "LARACRYPT"
-
-        self.api = ApiService()
-        self.executor = ThreadPoolExecutor(max_workers=2)
-
-        manager = ScreenManager(
-            transition=NoTransition()
-        )
-
-        manager.add_widget(HomeScreen(name="home"))
-        manager.add_widget(WelcomeScreen(name="welcome"))
-        manager.add_widget(RegisterScreen(name="register"))
-        manager.add_widget(LoginScreen(name="login"))
-        manager.add_widget(DashboardScreen(name="dashboard"))
-
-        self.manager = manager
-
-        # Vérification d'une session précédente
-        token = self.load_session()
-
-        if token:
-            manager.current = "welcome"
-
-            self.run_async(
-                lambda: self.api.get_profile(token),
-                lambda future: self.on_session_check_result(future)
-            )
-
-        return manager
-
-    def run_async(self, function, callback):
-
-        future = self.executor.submit(function)
-
-        def completed(future):
-            Clock.schedule_once(
-                lambda dt: callback(future),
-                0
-            )
-
-        future.add_done_callback(completed)
-
-    def save_session(self, token, user):
-
-        session_dir = Path(self.user_data_dir)
-        session_dir.mkdir(parents=True, exist_ok=True)
-
-        session_file = session_dir / "session.json"
-
-        session_file.write_text(
-            json.dumps({
-                "access_token": token,
-                "user": user
-            }),
-            encoding="utf-8"
-        )
-
-        try:
-            os.chmod(session_file, 0o600)
-        except OSError:
-            pass
-
-    def load_session(self):
-
-        session_file = Path(self.user_data_dir) / "session.json"
-
-        if not session_file.exists():
-            return None
-
-        try:
-            session_data = json.loads(
-                session_file.read_text(encoding="utf-8")
-            )
-
-            token = session_data.get("access_token")
-
-            if not isinstance(token, str) or not token.strip():
-                self.clear_session()
-                return None
-
-            return token
-
-        except (json.JSONDecodeError, OSError, AttributeError):
-            self.clear_session()
-            return None
-
-    def restore_session(self, success, result):
-
-        if success:
-            user = result.get("user", {})
-
-            if not user.get("id"):
-                self.clear_session()
-                self.manager.current = "welcome"
-                return
-
-            self.show_dashboard(user)
-
-        else:
-            error_message = str(result).lower()
-
-            if ("session expirée" in error_message or "jeton invalide" in error_message or "désactivé" in error_message):
-                self.clear_session()
-                self.manager.current = "welcome"
-
-            else:
-                self.manager.current = "welcome"
-                login_screen = self.manager.get_screen("login")
-                login_screen.status.text = (
-                    "Impossible de vérifier votre session. \n"
-                    "Vérifiez votre connexion et réessayez."
-                )
-
-
-    def on_session_check_result(self, future):
-
-        try:
-            success, result = future.result()
-        except Exception:
-            self.manager.current = "welcome"
+    def on_submit(self, instance):
+        if self.field_password.text != self.field_confirm.text:
+            self.status.text = "Les mots de passe ne correspondent pas."
+            self.status.color = STATUS_ERROR
             return
 
-        self.restore_session(success, result)
+        ok, message = App.get_running_app().db.register_user(
+            self.field_email.text, self.field_username.text, self.field_password.text
+        )
+        self.status.text = message
+        self.status.color = STATUS_OK if ok else STATUS_ERROR
+        if ok:
+            Clock.schedule_once(lambda *_: App.get_running_app().enter_vault(), 0.4)
 
 
-    def clear_session(self):
+class LoginScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(12))
 
-        session_file = Path(self.user_data_dir) / "session.json"
+        header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        back = create_button("←", height=48, font_size=20)
+        back.size_hint_x = None
+        back.width = dp(60)
+        back.bind(on_release=lambda *_: setattr(self.manager, "current", "welcome"))
+        header.add_widget(back)
+        label = create_label("Verrou local", 19, bold=True, halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        root.add_widget(header)
 
-        if session_file.exists():
-            session_file.unlink()
+        root.add_widget(logo_image(90))
+        self.field_identifier = create_input("E-mail ou nom d'utilisateur")
+        self.field_password = create_input("Mot de passe", password=True)
+        self.status = create_status()
 
-    def show_dashboard(self, user):
+        root.add_widget(self.field_identifier)
+        root.add_widget(self.field_password)
+        root.add_widget(self.status)
+        root.add_widget(Label(size_hint=(1, 1)))
 
-        dashboard = self.manager.get_screen("dashboard")
-        dashboard.display_user(user)
+        btn = create_button("Déverrouiller", accent=True)
+        btn.bind(on_release=self.on_login)
+        root.add_widget(btn)
+        self.add_widget(root)
 
-        self.manager.current = "dashboard"
+    def on_login(self, instance):
+        ok, user, message = App.get_running_app().db.verify_login(
+            self.field_identifier.text, self.field_password.text
+        )
+        self.status.text = message
+        self.status.color = STATUS_OK if ok else STATUS_ERROR
+        if ok:
+            Clock.schedule_once(lambda *_: App.get_running_app().enter_vault(), 0.3)
 
-    def on_stop(self):
-        self.executor.shutdown(wait=False, cancel_futures=True)
+
+# ----------------------------------------------------------------------
+# Module 2 — AuthenticatorVault : coffre des comptes, codes 30 s
+# ----------------------------------------------------------------------
+
+class CountdownBar(BoxLayout):
+    """Fine barre indiquant le temps restant de la fenêtre de 30 s."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.size_hint = (1, None)
+        self.height = dp(5)
+        self.fraction = 1.0
+
+        with self.canvas:
+            Color(0.82, 0.84, 0.88, 1)
+            self.track = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(2)])
+            Color(*accent_color())
+            self.fill = RoundedRectangle(pos=self.pos, size=(0, 0), radius=[dp(2)])
+
+        self.bind(pos=self._repaint, size=self._repaint)
+
+    def _repaint(self, *args):
+        self.track.pos = self.pos
+        self.track.size = self.size
+        self.fill.pos = self.pos
+        self.fill.size = (self.width * max(0.0, min(1.0, self.fraction)), self.height)
+
+    def set_fraction(self, fraction):
+        self.fraction = fraction
+        self._repaint()
+
+
+class AccountCard(BoxLayout):
+    """Carte d'un compte : service, badge algo, code 6 chiffres, rebours."""
+
+    def __init__(self, account, on_delete, width_dp=340, **kwargs):
+        super().__init__(**kwargs)
+        self.account = account
+        self.on_delete = on_delete
+        self.orientation = "vertical"
+        self.padding = dp(16)
+        self.spacing = dp(8)
+        self.size_hint = (None, None)
+        self.width = dp(width_dp)
+        self.height = dp(156)
+        self.last_counter = None
+
+        colors = theme_colors()
+
+        def paint(widget, *args):
+            widget.canvas.before.clear()
+            with widget.canvas.before:
+                Color(*colors["CARD"])
+                RoundedRectangle(pos=widget.pos, size=widget.size, radius=[dp(18)])
+
+        self.bind(pos=paint, size=paint)
+
+        top = BoxLayout(size_hint=(1, None), height=dp(26), spacing=dp(8))
+        service = create_label(account["service"], 17, bold=True, halign="left")
+        service.size_hint_x = 1
+        top.add_widget(service)
+
+        badge = create_label(ALGO_LABELS.get(account["algo"], account["algo"]), 12,
+                             color_key="GREY")
+        badge.size_hint = (None, 1)
+        badge.width = dp(110)
+        top.add_widget(badge)
+
+        btn_delete = Label(
+            text="✕", font_size=sp(16), color=colors["GREY"],
+            size_hint=(None, 1), width=dp(30),
+        )
+        top.add_widget(btn_delete)
+        self.add_widget(top)
+        btn_delete.bind(on_touch_down=self._maybe_delete)
+
+        self.lbl_code = Label(
+            text="— — —", font_size=sp(34), bold=True, color=colors["TEXT"],
+            size_hint=(1, None), height=dp(50),
+        )
+        self.add_widget(self.lbl_code)
+
+        self.bar = CountdownBar()
+        self.add_widget(self.bar)
+
+        self.lbl_meta = create_label("", 12, color_key="GREY", halign="left")
+        self.lbl_meta.height = dp(18)
+        self.add_widget(self.lbl_meta)
+
+        self.refresh(force=True)
+
+    def _maybe_delete(self, widget, touch):
+        if widget.collide_point(*touch.pos):
+            self.on_delete(self.account)
+            return True
+        return False
+
+    def match_filter(self, query):
+        query = (query or "").lower()
+        return (query in self.account["service"].lower()
+                or query in (self.account["identifiant"] or "").lower())
+
+    def refresh(self, force=False):
+        t = otp_engine.time_counter()
+        if not force and t == self.last_counter:
+            remaining = otp_engine.remaining_seconds()
+            self.bar.set_fraction(remaining / otp_engine.WINDOW_SECONDS)
+            return
+
+        self.last_counter = t
+        try:
+            result = otp_engine.generate_otp(self.account["algo"],
+                                             self.account["keys"], t)
+        except Exception:
+            self.lbl_code.text = "erreur"
+            return
+
+        code = result["otp"]
+        self.lbl_code.text = f"{code[:3]} {code[3:]}"
+        remaining = result["remaining_sec"]
+        self.bar.set_fraction(remaining / otp_engine.WINDOW_SECONDS)
+        self.lbl_meta.text = (f"{self.account['identifiant']}  ·  "
+                              f"{result['elapsed_ms']:.2f} ms  ·  {remaining} s")
+
+
+class VaultScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.root_layout = BoxLayout(orientation="vertical", padding=dp(16),
+                                     spacing=dp(10))
+
+        appbar = BoxLayout(size_hint=(1, None), height=dp(54), spacing=dp(10))
+        title = create_label("LARACRYPT", 22, bold=True, halign="left")
+        title.size_hint_x = 1
+        appbar.add_widget(title)
+
+        btn_theme = create_button("◐", height=46, font_size=18)
+        btn_theme.size_hint_x = None
+        btn_theme.width = dp(54)
+        btn_theme.bind(on_release=self.toggle_theme)
+        appbar.add_widget(btn_theme)
+
+        btn_verifier = create_button("srv", height=46, font_size=13)
+        btn_verifier.size_hint_x = None
+        btn_verifier.width = dp(64)
+        btn_verifier.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                        "verifier"))
+        appbar.add_widget(btn_verifier)
+
+        btn_lock = create_button("⏻", height=46, font_size=18)
+        btn_lock.size_hint_x = None
+        btn_lock.width = dp(54)
+        btn_lock.bind(on_release=self.lock_app)
+        appbar.add_widget(btn_lock)
+        self.root_layout.add_widget(appbar)
+
+        self.field_search = create_input("Rechercher des comptes", height=46)
+        self.field_search.bind(text=lambda w, t: self.apply_filter(t))
+        self.root_layout.add_widget(self.field_search)
+
+        self.list_container = BoxLayout(orientation="vertical", size_hint_y=None,
+                                        spacing=dp(12), padding=[0, dp(4)])
+        scroll = ScrollView()
+        scroll.add_widget(self.list_container)
+        self.root_layout.add_widget(scroll)
+
+        self.lbl_empty = create_label(
+            "Aucun compte.\nAjoutez-en un avec le bouton +", 15, color_key="GREY")
+        self.root_layout.add_widget(self.lbl_empty)
+
+        self.btn_add = create_button("+", height=dp(62), font_size=28, accent=True)
+        self.btn_add.size_hint = (None, None)
+        self.btn_add.width = dp(62)
+        self.btn_add.pos_hint = {"right": 0.96}
+        self.btn_add.bind(on_release=self.open_add_sheet)
+
+        overlay = FloatLayout()
+        overlay.add_widget(self.root_layout)
+        overlay.add_widget(self.btn_add)
+        self.add_widget(overlay)
+
+        self.cards = []
+        self._tick_event = None
+
+    def on_pre_enter(self, *args):
+        self.rebuild()
+        if self._tick_event is None:
+            self._tick_event = Clock.schedule_interval(self.tick, 1)
+
+    def on_leave(self, *args):
+        if self._tick_event is not None:
+            self._tick_event.cancel()
+            self._tick_event = None
+
+    def tick(self, dt):
+        for card in self.cards:
+            card.refresh()
+        return True
+
+    def rebuild(self):
+        self.list_container.clear_widgets()
+        self.cards = []
+        width_dp = (App.get_running_app().sm.width - dp(36)) / 1.0
+        accounts = App.get_running_app().db.list_accounts()
+
+        for account in accounts:
+            card = AccountCard(account, self.confirm_delete, width_dp=width_dp)
+            self.cards.append(card)
+            self.list_container.add_widget(card)
+
+        self.lbl_empty.text = ("Aucun compte.\nAjoutez-en un avec le bouton +"
+                               if not self.cards else "")
+        self.apply_filter(self.field_search.text)
+
+    def apply_filter(self, query):
+        visible = 0
+        for card in self.cards:
+            shown = card.match_filter(query)
+            card.height = dp(156) if shown else 0
+            card.opacity = 1 if shown else 0
+            if shown:
+                visible += 1
+        self.list_container.height = visible * dp(168)
+
+    def confirm_delete(self, account):
+        content = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(12))
+        content.add_widget(create_label(
+            f"Supprimer le compte\n{account['service']} ?", 16))
+        btns = BoxLayout(spacing=dp(10), size_hint=(1, None), height=dp(48))
+        btn_no = create_button("Annuler")
+        btn_yes = create_button("Supprimer", accent=True)
+        btns.add_widget(btn_no)
+        btns.add_widget(btn_yes)
+        content.add_widget(btns)
+
+        popup = Popup(title="Confirmation", content=content, size_hint=(0.8, 0.4))
+        btn_no.bind(on_release=popup.dismiss)
+        btn_yes.bind(on_release=lambda *_: self._do_delete(account, popup))
+        popup.open()
+
+    def _do_delete(self, account, popup):
+        App.get_running_app().db.delete_account(account["id"])
+        popup.dismiss()
+        self.rebuild()
+
+    def open_add_sheet(self, instance):
+        content = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(14))
+        content.add_widget(create_label("Ajouter un compte", 18, bold=True,
+                                        halign="left"))
+
+        btn_scan = create_button("Scanner un code QR", accent=True)
+        btn_scan.bind(on_release=lambda *_: self._go(popup, "scanner"))
+        content.add_widget(btn_scan)
+
+        btn_manual = create_button("Saisir une clé de configuration")
+        btn_manual.bind(on_release=lambda *_: self._go(popup, "add_account"))
+        content.add_widget(btn_manual)
+
+        btn_cancel = create_button("Annuler", height=42, font_size=14)
+        btn_cancel.bind(on_release=popup.dismiss)
+        content.add_widget(btn_cancel)
+
+        popup = Popup(title="Ajouter un compte", content=content,
+                      size_hint=(0.85, 0.45))
+        popup.open()
+
+    def _go(self, popup, screen_name):
+        popup.dismiss()
+        self.manager.current = screen_name
+
+    def toggle_theme(self, instance):
+        app = App.get_running_app()
+        new_mode = "sombre" if _current_theme["mode"] == "clair" else "clair"
+        app.save_settings({"mode": new_mode})
+        app.rebuild_interface()
+
+    def lock_app(self, instance):
+        app = App.get_running_app()
+        app.rebuild_interface()
+        app.sm.current = "login" if app.db.has_users() else "welcome"
+
+
+# ----------------------------------------------------------------------
+# Ajout manuel d'un compte
+# ----------------------------------------------------------------------
+
+class AddAccountScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._pending = None
+        root = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(10))
+
+        header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        back = create_button("←", height=48, font_size=20)
+        back.size_hint_x = None
+        back.width = dp(60)
+        back.bind(on_release=lambda *_: setattr(self.manager, "current", "vault"))
+        header.add_widget(back)
+        label = create_label("Saisir les détails du compte", 18, bold=True,
+                             halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        root.add_widget(header)
+
+        root.add_widget(section_title("Nom du compte"))
+        self.field_service = create_input("Ex : Google (alex.martin@gmail.com)")
+        root.add_widget(self.field_service)
+
+        root.add_widget(section_title("Identifiant"))
+        self.field_identifiant = create_input("Ex : alex.martin@gmail.com")
+        root.add_widget(self.field_identifiant)
+
+        root.add_widget(section_title("Algorithme cryptographique"))
+        self.spinner_algo = Spinner(
+            text="RSA",
+            values=("RSA", "ElGamal", "Merkle-Hellman (Sac à dos)"),
+            size_hint=(1, None), height=dp(48), font_size=sp(15),
+        )
+        root.add_widget(self.spinner_algo)
+
+        root.add_widget(create_label(
+            "Le compte dérive son code du compteur temporel (30 s).\n"
+            "Les clés de simulation sont générées sur l'appareil.",
+            13, color_key="GREY", halign="left"))
+
+        self.status = create_status()
+        root.add_widget(self.status)
+        root.add_widget(Label(size_hint=(1, 1)))
+
+        self.btn_add = create_button("Ajouter", accent=True)
+        self.btn_add.bind(on_release=self.on_add)
+        root.add_widget(self.btn_add)
+        self.add_widget(root)
+
+    def _algo_from_spinner(self):
+        text = self.spinner_algo.text
+        if text.startswith("RSA"):
+            return "RSA"
+        if text.startswith("ElGamal"):
+            return "ELGAMAL"
+        return "KNAPSACK"
+
+    def on_add(self, instance):
+        service = self.field_service.text.strip()
+        identifiant = self.field_identifiant.text.strip()
+        if not service:
+            self.status.text = "Le nom du compte est requis."
+            self.status.color = STATUS_ERROR
+            return
+
+        algo = self._algo_from_spinner()
+        self._pending = (service, identifiant, algo)
+        self.status.text = f"Génération des clés {ALGO_LABELS[algo]}…"
+        self.status.color = theme_colors()["GREY"]
+        self.btn_add.disabled = True
+        App.get_running_app().run_async(otp_engine.generate_keys,
+                                        self._on_keys_generated, algo)
+
+    def _on_keys_generated(self, task):
+        self.btn_add.disabled = False
+        if task.error is not None:
+            self.status.text = f"Échec de génération : {task.error}"
+            self.status.color = STATUS_ERROR
+            return
+
+        service, identifiant, algo = self._pending
+        account_id, message = App.get_running_app().db.add_account(
+            service, identifiant, algo, task.result)
+        if account_id is None:
+            self.status.text = message
+            self.status.color = STATUS_ERROR
+            return
+
+        self.status.text = "Compte ajouté."
+        self.status.color = STATUS_OK
+        self.field_service.text = ""
+        self.field_identifiant.text = ""
+        Clock.schedule_once(lambda *_: setattr(self.manager, "current", "vault"), 0.4)
+
+
+# ----------------------------------------------------------------------
+# Module 3 — QRBridge : scanner / importer un QR d'enrôlement
+# ----------------------------------------------------------------------
+
+class ScannerScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.zbarcam = None
+        root = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(10))
+
+        header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        back = create_button("←", height=48, font_size=20)
+        back.size_hint_x = None
+        back.width = dp(60)
+        back.bind(on_release=lambda *_: self.manager.current and
+                  setattr(self.manager, "current", "vault"))
+        header.add_widget(back)
+        label = create_label("Scanner un code QR", 18, bold=True, halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        root.add_widget(header)
+
+        self.camera_slot = BoxLayout(size_hint=(1, 1))
+        root.add_widget(self.camera_slot)
+
+        self.lbl_hint = create_label(
+            "Placez le code QR (RSA, Merkle-Hellman ou ElGamal)\n"
+            "dans le cadre pour le scanner.", 14, color_key="GREY")
+        root.add_widget(self.lbl_hint)
+
+        self.btn_import = create_button("Importer une image QR", accent=True)
+        self.btn_import.bind(on_release=self.open_filechooser)
+        root.add_widget(self.btn_import)
+
+        self.status = create_status()
+        root.add_widget(self.status)
+        self.add_widget(root)
+
+    def on_pre_enter(self, *args):
+        self.status.text = ""
+        if qr_bridge.has_decoder():
+            self._try_start_camera()
+        else:
+            self.camera_slot.clear_widgets()
+            self.lbl_hint.text = (
+                "Décodeur QR indisponible sur cet appareil.\n"
+                "Importez une image QR ou saisissez la clé manuellement.")
+
+    def on_leave(self, *args):
+        self._stop_camera()
+
+    def _try_start_camera(self):
+        self.camera_slot.clear_widgets()
+        try:
+            from kivy_garden.zbarcam import ZBarCam
+            self.zbarcam = ZBarCam()
+            self.zbarcam.bind(symbols=self._on_symbols)
+            self.camera_slot.add_widget(self.zbarcam)
+        except Exception:
+            self.zbarcam = None
+            self.lbl_hint.text = (
+                "Caméra indisponible sur cet appareil.\n"
+                "Importez une image QR depuis la galerie ci-dessous.")
+
+    def _stop_camera(self):
+        if self.zbarcam is not None:
+            try:
+                self.zbarcam.release()
+            except Exception:
+                pass
+            self.zbarcam = None
+            self.camera_slot.clear_widgets()
+
+    def _on_symbols(self, widget, symbols):
+        for symbol in symbols:
+            payload = qr_bridge.parse_payload(symbol.data)
+            if payload is not None:
+                self._stop_camera()
+                self.enroll_payload(payload)
+                return
+
+    def open_filechooser(self, instance):
+        chooser = FileChooserIconView(filters=["*.png", "*.jpg", "*.jpeg"],
+                                      path=os.path.expanduser("~"))
+        layout = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
+        layout.add_widget(chooser)
+        btns = BoxLayout(size_hint=(1, None), height=dp(46), spacing=dp(8))
+        btn_cancel = create_button("Annuler")
+        btn_pick = create_button("Choisir", accent=True)
+        btns.add_widget(btn_cancel)
+        btns.add_widget(btn_pick)
+        layout.add_widget(btns)
+
+        popup = Popup(title="Choisir une image QR", content=layout,
+                      size_hint=(0.9, 0.85))
+        btn_cancel.bind(on_release=popup.dismiss)
+        btn_pick.bind(on_release=lambda *_: self._pick_file(chooser, popup))
+        popup.open()
+
+    def _pick_file(self, chooser, popup):
+        selection = chooser.selection
+        popup.dismiss()
+        if not selection:
+            return
+
+        if not qr_bridge.has_decoder():
+            self.status.text = "Décodeur QR indisponible : utilisez la saisie manuelle."
+            self.status.color = STATUS_ERROR
+            return
+
+        payload = qr_bridge.decode_image_file(selection[0])
+        if payload is None:
+            self.status.text = "Aucun code QR d'enrôlement détecté dans l'image."
+            self.status.color = STATUS_ERROR
+            return
+
+        self.enroll_payload(payload)
+
+    def enroll_payload(self, payload):
+        account_id, message = App.get_running_app().db.add_account(
+            payload["service"], payload.get("identifiant", ""),
+            payload["algo"], payload["keys"])
+        if account_id is None:
+            self.status.text = message
+            self.status.color = STATUS_ERROR
+            return
+
+        self.status.text = f"Compte « {payload['service']} » ajouté."
+        self.status.color = STATUS_OK
+        Clock.schedule_once(lambda *_: setattr(self.manager, "current", "vault"), 0.4)
+
+
+# ----------------------------------------------------------------------
+# Module 4 — ServerVerifier : simulateur de service distant
+# ----------------------------------------------------------------------
+
+class VerifierScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.pending_payload = None
+
+        scroll_root = ScrollView()
+        root = BoxLayout(orientation="vertical", padding=dp(20), spacing=dp(10),
+                         size_hint_y=None)
+        root.bind(minimum_height=root.setter("height"))
+
+        header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        back = create_button("←", height=48, font_size=20)
+        back.size_hint_x = None
+        back.width = dp(60)
+        back.bind(on_release=lambda *_: setattr(self.manager, "current", "vault"))
+        header.add_widget(back)
+        label = create_label("Simulateur serveur", 18, bold=True, halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        root.add_widget(header)
+
+        root.add_widget(section_title("Enrôlement d'un service simulé"))
+        self.field_service = create_input("Nom du service (ex : ENSPM)", height=46)
+        self.field_identifiant = create_input("Identifiant du compte", height=46)
+        self.spinner_algo = Spinner(
+            text="RSA", values=("RSA", "ElGamal", "Merkle-Hellman (Sac à dos)"),
+            size_hint=(1, None), height=dp(46), font_size=sp(15))
+        root.add_widget(self.field_service)
+        root.add_widget(self.field_identifiant)
+        root.add_widget(self.spinner_algo)
+
+        self.btn_enroll = create_button("Générer le QR d'enrôlement", accent=True)
+        self.btn_enroll.bind(on_release=self.on_enroll)
+        root.add_widget(self.btn_enroll)
+
+        self.status_enroll = create_status()
+        root.add_widget(self.status_enroll)
+
+        self.qr_slot = BoxLayout(size_hint=(1, None), height=dp(0))
+        root.add_widget(self.qr_slot)
+
+        self.btn_push = create_button(
+            "Ajouter ce compte au coffre (simulation de scan)")
+        self.btn_push.bind(on_release=self.on_push_to_vault)
+        root.add_widget(self.btn_push)
+
+        root.add_widget(section_title("Vérification d'un code"))
+        self.spinner_account = Spinner(text="Aucun compte enrôlé", values=(),
+                                       size_hint=(1, None), height=dp(46),
+                                       font_size=sp(14))
+        root.add_widget(self.spinner_account)
+
+        self.field_code = create_input("Code à 6 chiffres", height=46)
+        root.add_widget(self.field_code)
+
+        btns = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
+        self.btn_verify = create_button("Vérifier", accent=True)
+        self.btn_verify.bind(on_release=self.on_verify)
+        self.btn_expired = create_button("Tester un code expiré")
+        self.btn_expired.bind(on_release=self.on_test_expired)
+        btns.add_widget(self.btn_verify)
+        btns.add_widget(self.btn_expired)
+        root.add_widget(btns)
+
+        self.lbl_result = create_label("", 17, bold=True)
+        self.lbl_result.height = dp(48)
+        root.add_widget(self.lbl_result)
+        self.lbl_detail = create_label("", 13, color_key="GREY")
+        root.add_widget(self.lbl_detail)
+
+        scroll_root.add_widget(root)
+        self.add_widget(scroll_root)
+
+    def on_pre_enter(self, *args):
+        self.refresh_accounts()
+
+    def refresh_accounts(self):
+        accounts = App.get_running_app().db.list_accounts()
+        labels = [self._account_label(a) for a in accounts]
+        self.spinner_account.values = labels
+        self.spinner_account.text = labels[0] if labels else "Aucun compte enrôlé"
+
+    @staticmethod
+    def _account_label(account):
+        return (f"{account['service']} ({account['identifiant'] or '—'})"
+                f" · {ALGO_LABELS[account['algo']]}")
+
+    def _selected_account(self):
+        accounts = App.get_running_app().db.list_accounts()
+        for account in accounts:
+            if self._account_label(account) == self.spinner_account.text:
+                return account
+        return None
+
+    @staticmethod
+    def _algo_from_spinner(text):
+        if text.startswith("RSA"):
+            return "RSA"
+        if text.startswith("ElGamal"):
+            return "ELGAMAL"
+        return "KNAPSACK"
+
+    # --- Enrôlement (génération de clés + QR) -------------------------
+
+    def on_enroll(self, instance):
+        service = self.field_service.text.strip()
+        if not service:
+            self.status_enroll.text = "Le nom du service est requis."
+            self.status_enroll.color = STATUS_ERROR
+            return
+
+        algo = self._algo_from_spinner(self.spinner_algo.text)
+        identifiant = self.field_identifiant.text.strip()
+        self.status_enroll.text = f"Génération des clés {ALGO_LABELS[algo]}…"
+        self.status_enroll.color = theme_colors()["GREY"]
+        self.btn_enroll.disabled = True
+        App.get_running_app().run_async(self._enroll_worker, self._on_enroll_done,
+                                        (service, identifiant, algo))
+
+    @staticmethod
+    def _enroll_worker(args):
+        service, identifiant, algo = args
+        keys = otp_engine.generate_keys(algo)
+        return qr_bridge.build_enrollment_payload(service, identifiant, algo, keys)
+
+    def _on_enroll_done(self, task):
+        self.btn_enroll.disabled = False
+        if task.error is not None:
+            self.status_enroll.text = f"Échec : {task.error}"
+            self.status_enroll.color = STATUS_ERROR
+            return
+
+        payload = task.result
+        qr_dir = os.path.join(App.get_running_app().user_data_dir, "qr")
+        os.makedirs(qr_dir, exist_ok=True)
+        filename = f"enrolement_{qr_bridge.safe_filename(payload['service'])}.png"
+        qr_path = os.path.join(qr_dir, filename)
+
+        try:
+            qr_bridge.encode_payload_png(payload, qr_path)
+        except Exception as error:
+            self.status_enroll.text = (
+                f"QR indisponible ({error}). Utilisez la saisie manuelle.")
+            self.status_enroll.color = STATUS_ERROR
+            return
+
+        self.pending_payload = payload
+        self.qr_slot.clear_widgets()
+        self.qr_slot.height = dp(230)
+        self.qr_slot.add_widget(AsyncImage(source=qr_path, size_hint=(1, 1),
+                                           fit_mode="contain"))
+        self.status_enroll.text = f"QR généré : {filename}"
+        self.status_enroll.color = STATUS_OK
+
+    def on_push_to_vault(self, instance):
+        if self.pending_payload is None:
+            self.status_enroll.text = "Générez d'abord un QR d'enrôlement."
+            self.status_enroll.color = STATUS_ERROR
+            return
+
+        payload = self.pending_payload
+        account_id, message = App.get_running_app().db.add_account(
+            payload["service"], payload.get("identifiant", ""),
+            payload["algo"], payload["keys"])
+        if account_id:
+            self.status_enroll.text = f"« {payload['service']} » ajouté au coffre."
+            self.status_enroll.color = STATUS_OK
+            self.qr_slot.clear_widgets()
+            self.qr_slot.height = dp(0)
+            self.pending_payload = None
+            self.refresh_accounts()
+        else:
+            self.status_enroll.text = message
+            self.status_enroll.color = STATUS_ERROR
+
+    # --- Vérification (Flux D) ----------------------------------------
+
+    def on_verify(self, instance):
+        self._verify(self.field_code.text.strip())
+
+    def on_test_expired(self, instance):
+        account = self._selected_account()
+        if account is None:
+            self._show_result(False, "Aucun compte enrôlé.", 0.0)
+            return
+        t_old = otp_engine.time_counter() - 3
+        old_code = otp_engine.generate_otp(account["algo"],
+                                           account["keys"], t_old)["otp"]
+        self.field_code.text = old_code
+        self._verify(old_code)
+
+    def _verify(self, code):
+        account = self._selected_account()
+        if account is None:
+            self._show_result(False, "Aucun compte enrôlé.", 0.0)
+            return
+
+        result = otp_engine.verify_otp(account["algo"], account["keys"], code,
+                                       t_server=otp_engine.time_counter(), window=1)
+
+        if result["valid"]:
+            drift = result["matched_counter"] - otp_engine.time_counter()
+            drift_text = {0: "t", -1: "t-1", 1: "t+1"}.get(drift, str(drift))
+            self._show_result(True,
+                              f"Fenêtre acceptée : {drift_text}  ·  vérification "
+                              f"en {result['elapsed_ms']:.2f} ms",
+                              result["elapsed_ms"])
+        else:
+            self._show_result(False,
+                              f"Code refusé (fenêtres t-1, t, t+1 testées)  ·  "
+                              f"{result['elapsed_ms']:.2f} ms",
+                              result["elapsed_ms"])
+
+    def _show_result(self, valid, detail, elapsed_ms):
+        self.lbl_result.text = ("Authentification réussie" if valid
+                                else "Authentification échouée")
+        self.lbl_result.color = STATUS_OK if valid else STATUS_ERROR
+        self.lbl_detail.text = detail
+
+
+# ----------------------------------------------------------------------
+# Application
+# ----------------------------------------------------------------------
+
+class LARACRYPTApp(App):
+    title = "LARACRYPT"
+
+    def build(self):
+        self.executor = ThreadPoolExecutor(max_workers=2)
+        self.db = AppDatabase(os.path.join(self.user_data_dir, "laracrypt.db"))
+        self._load_settings()
+        self._apply_window_theme()
+
+        self.sm = ScreenManager()
+        self.sm.add_widget(WelcomeScreen(name="welcome"))
+        self.sm.add_widget(RegisterScreen(name="register"))
+        self.sm.add_widget(LoginScreen(name="login"))
+        self.sm.add_widget(VaultScreen(name="vault"))
+        self.sm.add_widget(AddAccountScreen(name="add_account"))
+        self.sm.add_widget(ScannerScreen(name="scanner"))
+        self.sm.add_widget(VerifierScreen(name="verifier"))
+        self.sm.current = "welcome"
+
+        return self.sm
+
+    def enter_vault(self):
+        self.sm.current = "vault"
+
+    # --- Apparence -----------------------------------------------------
+
+    def _settings_file(self):
+        return os.path.join(self.user_data_dir, "settings.json")
+
+    def _load_settings(self):
+        try:
+            with open(self._settings_file(), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            mode = data.get("mode", "clair")
+        except Exception:
+            mode = "clair"
+        _current_theme["mode"] = mode if mode in THEMES else "clair"
+
+    def save_settings(self, patch):
+        data = {"mode": _current_theme["mode"]}
+        data.update(patch)
+        try:
+            with open(self._settings_file(), "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+        except Exception:
+            pass
+
+    def _apply_window_theme(self):
+        try:
+            Window.clearcolor = theme_colors()["BACKGROUND"]
+        except Exception:
+            pass
+
+    def rebuild_interface(self):
+        current = self.sm.current
+        self.sm.clear_widgets()
+        self._apply_window_theme()
+        self.sm.add_widget(WelcomeScreen(name="welcome"))
+        self.sm.add_widget(RegisterScreen(name="register"))
+        self.sm.add_widget(LoginScreen(name="login"))
+        self.sm.add_widget(VaultScreen(name="vault"))
+        self.sm.add_widget(AddAccountScreen(name="add_account"))
+        self.sm.add_widget(ScannerScreen(name="scanner"))
+        self.sm.add_widget(VerifierScreen(name="verifier"))
+        self.sm.current = current if self.sm.has_screen(current) else "welcome"
+
+    # --- Threads ---------------------------------------------------------
+
+    def run_async(self, function, callback, *args):
+        """Exécute function(*args) hors du thread UI, puis callback(task)."""
+        task = Task()
+
+        def worker():
+            try:
+                task.result = function(*args)
+            except Exception as error:  # propagé à l'UI via task.error
+                task.error = error
+            Clock.schedule_once(lambda dt: callback(task), 0)
+
+        self.executor.submit(worker)
 
 
 if __name__ == "__main__":

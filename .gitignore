@@ -1,1 +1,10 @@
+.buildozer/
+bin/
+.venv/
+.venv-1/
+.venv-2/
+.venv-buildozer/
+__pycache__/
+*.pyc
+.pytest_cache/
 .env
