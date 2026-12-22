@@ -40,6 +40,7 @@ from kivy.graphics import Color, RoundedRectangle
 
 from mobile.db import AppDatabase
 from mobile import otp_engine
+from mobile import verifier as otp_verifier
 from mobile import qr_bridge
 
 ALGO_LABELS = {
@@ -897,10 +898,13 @@ class VerifierScreen(Screen):
         btns = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
         self.btn_verify = create_button("Vérifier", accent=True)
         self.btn_verify.bind(on_release=self.on_verify)
-        self.btn_expired = create_button("Tester un code expiré")
+        self.btn_expired = create_button("Code expiré")
         self.btn_expired.bind(on_release=self.on_test_expired)
+        self.btn_scenarios = create_button("Scénarios")
+        self.btn_scenarios.bind(on_release=self.on_run_scenarios)
         btns.add_widget(self.btn_verify)
         btns.add_widget(self.btn_expired)
+        btns.add_widget(self.btn_scenarios)
         root.add_widget(btns)
 
         self.lbl_result = create_label("", 17, bold=True)
@@ -1014,10 +1018,10 @@ class VerifierScreen(Screen):
             self.status_enroll.text = message
             self.status_enroll.color = STATUS_ERROR
 
-    # --- Vérification (Flux D) ----------------------------------------
+    # --- Vérification (voie indépendante : contrôle de la preuve) -----
 
     def on_verify(self, instance):
-        self._verify(self.field_code.text.strip())
+        self._verify_current()
 
     def on_test_expired(self, instance):
         account = self._selected_account()
@@ -1025,32 +1029,129 @@ class VerifierScreen(Screen):
             self._show_result(False, "Aucun compte enrôlé.", 0.0)
             return
         t_old = otp_engine.time_counter() - 3
-        old_code = otp_engine.generate_otp(account["algo"],
-                                           account["keys"], t_old)["otp"]
-        self.field_code.text = old_code
-        self._verify(old_code)
+        submission = otp_engine.generate_otp(account["algo"],
+                                             account["keys"], t=t_old)
+        self.field_code.text = submission["otp"]
+        verdict = otp_verifier.verify_proof(
+            account["algo"], account["keys"], submission["proof"],
+            submission["otp"], t_old, t_server=otp_engine.time_counter())
+        self._show_verdict(verdict)
 
-    def _verify(self, code):
+    def _verify_current(self):
         account = self._selected_account()
         if account is None:
             self._show_result(False, "Aucun compte enrôlé.", 0.0)
             return
+        try:
+            t_now = otp_engine.time_counter()
+            # Le « client » soumet son code accompagné de sa preuve ;
+            # le vérificateur contrôle la preuve par la voie publique
+            # (signature ou déchiffrement), sans régénérer le code.
+            submission = otp_engine.generate_otp(account["algo"],
+                                                 account["keys"], t=t_now)
+            verdict = otp_verifier.verify_proof(
+                account["algo"], account["keys"], submission["proof"],
+                self.field_code.text.strip(), t_now,
+                t_server=otp_engine.time_counter())
+        except ValueError as error:
+            self._show_result(False, f"Clés invalides : {error}", 0.0)
+            return
+        self._show_verdict(verdict)
 
-        result = otp_engine.verify_otp(account["algo"], account["keys"], code,
-                                       t_server=otp_engine.time_counter(), window=1)
+    def on_run_scenarios(self, instance):
+        account = self._selected_account()
+        if account is None:
+            self.lbl_result.text = "Scénarios indisponibles"
+            self.lbl_result.color = STATUS_ERROR
+            self.lbl_detail.text = "Aucun compte enrôlé."
+            return
 
-        if result["valid"]:
-            drift = result["matched_counter"] - otp_engine.time_counter()
-            drift_text = {0: "t", -1: "t-1", 1: "t+1"}.get(drift, str(drift))
-            self._show_result(True,
-                              f"Fenêtre acceptée : {drift_text}  ·  vérification "
-                              f"en {result['elapsed_ms']:.2f} ms",
-                              result["elapsed_ms"])
+        algo = account["algo"]
+        keys = account["keys"]
+        t_now = otp_engine.time_counter()
+        lines = []
+
+        def record(name, verdict):
+            issue = "valide" if verdict["valid"] else "refusé"
+            lines.append(f"{name} : {verdict['reason']} ({issue}, "
+                         f"{verdict['elapsed_ms']:.2f} ms)")
+
+        # 1. Code correct
+        good = otp_engine.generate_otp(algo, keys, t=t_now)
+        record("Code correct",
+               otp_verifier.verify_proof(algo, keys, good["proof"],
+                                         good["otp"], t_now, t_server=t_now))
+        # 2. Code incorrect
+        wrong = "000000" if good["otp"] != "000000" else "000001"
+        record("Code incorrect",
+               otp_verifier.verify_proof(algo, keys, good["proof"], wrong,
+                                         t_now, t_server=t_now))
+        # 3. Code expiré (t-3)
+        old = otp_engine.generate_otp(algo, keys, t=t_now - 3)
+        record("Code expiré",
+               otp_verifier.verify_proof(algo, keys, old["proof"],
+                                         old["otp"], t_now - 3,
+                                         t_server=t_now))
+        # 4. Preuve altérée
+        proof = good["proof"]
+        if algo == "ELGAMAL":
+            bad_proof = (proof[0] + 1, proof[1])
         else:
-            self._show_result(False,
-                              f"Code refusé (fenêtres t-1, t, t+1 testées)  ·  "
-                              f"{result['elapsed_ms']:.2f} ms",
-                              result["elapsed_ms"])
+            bad_proof = proof + 1
+        record("Preuve altérée",
+               otp_verifier.verify_proof(algo, keys, bad_proof,
+                                         good["otp"], t_now,
+                                         t_server=t_now))
+        # 5. Clé invalide
+        broken = dict(keys)
+        if algo == "RSA":
+            broken["d"] = 3
+        elif algo == "ELGAMAL":
+            broken["y"] = (broken["y"] + 1) % broken["p"]
+        else:
+            broken["q"] = 4
+        record("Clé invalide",
+               otp_verifier.verify_proof(algo, broken, good["proof"],
+                                         good["otp"], t_now,
+                                         t_server=t_now))
+        # 6. Compte inexistant (aucune clé disponible)
+        record("Compte inexistant",
+               otp_verifier.verify_proof(algo, {}, good["proof"],
+                                         good["otp"], t_now,
+                                         t_server=t_now))
+        # 7. Code déjà utilisé (anti-rejeu)
+        record("Code déjà utilisé",
+               otp_verifier.verify_proof(algo, keys, good["proof"],
+                                         good["otp"], t_now,
+                                         t_server=t_now,
+                                         used_counters={t_now}))
+
+        self.lbl_result.text = "Scénarios exécutés"
+        self.lbl_result.color = STATUS_OK
+        self.lbl_detail.text = "\n".join(lines)
+
+    def _show_verdict(self, verdict):
+        reason_texts = {
+            "CODE_MISMATCH": "Code incorrect",
+            "EXPIRED": "Code expiré",
+            "INVALID_PROOF": "Preuve invalide",
+            "INVALID_PARAMS": "Paramètres incorrects",
+            "INVALID_KEYS": "Clé invalide",
+            "REPLAYED": "Code déjà utilisé",
+        }
+        valid = verdict["valid"]
+        self.lbl_result.text = ("Authentification réussie" if valid
+                                else reason_texts.get(verdict["reason"],
+                                                      "Vérification échouée"))
+        self.lbl_result.color = STATUS_OK if valid else STATUS_ERROR
+        drift = verdict["counter"] - otp_engine.time_counter()
+        drift_text = {0: "t", -1: "t-1", 1: "t+1"}.get(drift, f"{drift:+d}")
+        algo = ALGO_LABELS.get(verdict["algo"], verdict["algo"])
+        self.lbl_detail.text = (
+            f"{algo} · fenêtre {drift_text} (t={verdict['counter']}) · "
+            f"{verdict['remaining_sec']} s restantes · "
+            f"vérification en {verdict['elapsed_ms']:.2f} ms\n"
+            f"{verdict['detail']}")
 
     def _show_result(self, valid, detail, elapsed_ms):
         self.lbl_result.text = ("Authentification réussie" if valid
