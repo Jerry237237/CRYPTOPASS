@@ -23,8 +23,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
+from kivy.core.text import LabelBase
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
+from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.filechooser import FileChooserIconView
@@ -36,12 +39,15 @@ from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
+from kivy.uix.widget import Widget
 from kivy.graphics import Color, RoundedRectangle
 
 from mobile.db import AppDatabase
 from mobile import otp_engine
 from mobile import verifier as otp_verifier
 from mobile import qr_bridge
+from mobile import benchmark
+from mobile import icons
 
 ALGO_LABELS = {
     "RSA": "RSA",
@@ -51,24 +57,32 @@ ALGO_LABELS = {
 
 THEMES = {
     "clair": {
-        "BACKGROUND": (0.955, 0.965, 0.975, 1),
+        "BACKGROUND": (0.973, 0.965, 0.949, 1),
         "CARD": (1, 1, 1, 1),
-        "FIELD": (0.90, 0.92, 0.95, 1),
-        "TEXT": (0.13, 0.15, 0.20, 1),
-        "GREY": (0.45, 0.50, 0.58, 1),
+        "FIELD": (0.941, 0.929, 0.902, 1),
+        "TEXT": (0.13, 0.12, 0.10, 1),
+        "GREY": (0.50, 0.47, 0.42, 1),
     },
     "sombre": {
-        "BACKGROUND": (0.07, 0.08, 0.11, 1),
-        "CARD": (0.14, 0.16, 0.21, 1),
-        "FIELD": (0.18, 0.20, 0.26, 1),
-        "TEXT": (0.92, 0.93, 0.96, 1),
-        "GREY": (0.65, 0.68, 0.74, 1),
+        "BACKGROUND": (0.043, 0.043, 0.055, 1),
+        "CARD": (0.110, 0.110, 0.145, 1),
+        "FIELD": (0.165, 0.165, 0.210, 1),
+        "TEXT": (0.94, 0.93, 0.90, 1),
+        "GREY": (0.66, 0.64, 0.60, 1),
     },
 }
 
+# Or LARACRYPT : or profond sur thème clair, or lumineux sur fond noir.
 ACCENTS = {
-    "clair": (0.10, 0.45, 0.91, 1),
-    "sombre": (0.29, 0.56, 0.95, 1),
+    "clair": (0.620, 0.471, 0.106, 1),
+    "sombre": (0.851, 0.686, 0.255, 1),
+}
+
+# Texte posé sur un fond accentué (or) : blanc sur or foncé,
+# noir sur or clair.
+ACCENT_TEXT = {
+    "clair": (1, 1, 1, 1),
+    "sombre": (0.10, 0.08, 0.02, 1),
 }
 
 STATUS_OK = (0.20, 0.65, 0.35, 1)
@@ -88,23 +102,28 @@ def accent_color():
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "mobile", "assets")
 
+# Police d'icônes Material Design Icons (embarquée, hors ligne).
+LabelBase.register(name=icons.FONT_NAME, fn_regular=icons.font_path())
+
 
 # ----------------------------------------------------------------------
 # Widgets de base
 # ----------------------------------------------------------------------
 
-def create_button(text, height=52, font_size=16, accent=False):
+def create_button(text, height=52, font_size=16, accent=False, icon=None):
+    """Bouton arrondi ; avec icon=<nom MDI>, icône + texte centrés."""
     colors = theme_colors()
+    text_color = (ACCENT_TEXT[_current_theme["mode"]] if accent
+                  else colors["TEXT"])
     btn = Button(
-        text=text,
+        text="" if icon else text,
         size_hint=(1, None),
         height=dp(height),
         font_size=sp(font_size),
-        bold=accent,
         background_normal="",
         background_down="",
         background_color=(0, 0, 0, 0),
-        color=(1, 1, 1, 1) if accent else colors["TEXT"],
+        color=text_color,
     )
 
     def paint(widget, *args):
@@ -114,7 +133,39 @@ def create_button(text, height=52, font_size=16, accent=False):
             RoundedRectangle(pos=widget.pos, size=widget.size, radius=[dp(height / 2)])
 
     btn.bind(pos=paint, size=paint)
+
+    if icon:
+        row = BoxLayout(spacing=dp(8), size_hint=(None, None))
+        glyph_label = Label(
+            text=icons.glyph(icon), font_name=icons.FONT_NAME,
+            font_size=sp(font_size + 4), color=text_color,
+            size_hint=(None, 1))
+        text_label = Label(text=text, font_size=sp(font_size),
+                           bold=accent, color=text_color,
+                           size_hint=(None, 1))
+        row.add_widget(glyph_label)
+        row.add_widget(text_label)
+
+        def sync_row(*_args):
+            row.width = (glyph_label.texture_size[0] + dp(8)
+                         + text_label.texture_size[0])
+            row.height = max(glyph_label.texture_size[1],
+                             text_label.texture_size[1])
+
+        glyph_label.bind(texture_size=sync_row)
+        text_label.bind(texture_size=sync_row)
+        content = AnchorLayout()
+        content.add_widget(row)
+        btn.add_widget(content)
+        btn.label_text = text_label
+
     return btn
+
+
+def create_glyph_button(icon_name, height=46, font_size=20, accent=False):
+    """Bouton contenant uniquement une icône."""
+    return create_button("", height=height, font_size=font_size,
+                         accent=accent, icon=icon_name)
 
 
 def create_input(hint, password=False, height=52):
@@ -202,11 +253,13 @@ class WelcomeScreen(Screen):
 
         root.add_widget(Label(size_hint=(1, 1)))
 
-        self.btn_start = create_button("Commencer", accent=True)
+        self.btn_start = create_button("Commencer", accent=True,
+                                       icon="arrow-right")
         self.btn_start.bind(on_release=self.on_start)
         root.add_widget(self.btn_start)
 
-        self.btn_guest = create_button("Utiliser sans compte", height=44, font_size=14)
+        self.btn_guest = create_button("Utiliser sans compte", height=44,
+                                       font_size=14, icon="account")
         self.btn_guest.bind(on_release=self.on_guest)
         root.add_widget(self.btn_guest)
 
@@ -248,14 +301,14 @@ class RegisterScreen(Screen):
         root.add_widget(self.status)
         root.add_widget(Label(size_hint=(1, 1)))
 
-        btn = create_button("Créer le compte", accent=True)
+        btn = create_button("Créer le compte", accent=True, icon="check")
         btn.bind(on_release=self.on_submit)
         root.add_widget(btn)
         self.add_widget(root)
 
     def _header(self, title):
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("←", height=48, font_size=20)
+        back = create_button("", height=48, font_size=20, icon="arrow-left")
         back.size_hint_x = None
         back.width = dp(60)
         back.bind(on_release=self.go_back)
@@ -289,7 +342,7 @@ class LoginScreen(Screen):
         root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(12))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("←", height=48, font_size=20)
+        back = create_button("", height=48, font_size=20, icon="arrow-left")
         back.size_hint_x = None
         back.width = dp(60)
         back.bind(on_release=lambda *_: setattr(self.manager, "current", "welcome"))
@@ -309,7 +362,8 @@ class LoginScreen(Screen):
         root.add_widget(self.status)
         root.add_widget(Label(size_hint=(1, 1)))
 
-        btn = create_button("Déverrouiller", accent=True)
+        btn = create_button("Déverrouiller", accent=True,
+                            icon="lock-open-variant")
         btn.bind(on_release=self.on_login)
         root.add_widget(btn)
         self.add_widget(root)
@@ -392,13 +446,20 @@ class AccountCard(BoxLayout):
         badge.width = dp(110)
         top.add_widget(badge)
 
-        btn_delete = Label(
-            text="✕", font_size=sp(16), color=colors["GREY"],
-            size_hint=(None, 1), width=dp(30),
-        )
+        btn_copy = create_glyph_button("content-copy", height=26,
+                                       font_size=15)
+        btn_copy.size_hint = (None, 1)
+        btn_copy.width = dp(34)
+        btn_copy.bind(on_release=lambda *_: self._copy_code())
+        top.add_widget(btn_copy)
+
+        btn_delete = create_glyph_button("delete", height=26,
+                                         font_size=15)
+        btn_delete.size_hint = (None, 1)
+        btn_delete.width = dp(34)
+        btn_delete.bind(on_release=lambda *_: self.on_delete(self.account))
         top.add_widget(btn_delete)
         self.add_widget(top)
-        btn_delete.bind(on_touch_down=self._maybe_delete)
 
         self.lbl_code = Label(
             text="— — —", font_size=sp(34), bold=True, color=colors["TEXT"],
@@ -415,11 +476,11 @@ class AccountCard(BoxLayout):
 
         self.refresh(force=True)
 
-    def _maybe_delete(self, widget, touch):
-        if widget.collide_point(*touch.pos):
-            self.on_delete(self.account)
-            return True
-        return False
+    def _copy_code(self):
+        code = self.lbl_code.text.replace(" ", "")
+        if code and code not in ("— — —", "erreur"):
+            Clipboard.copy(code)
+            self.lbl_meta.text = "Code copié dans le presse-papiers"
 
     def match_filter(self, query):
         query = (query or "").lower()
@@ -460,29 +521,47 @@ class VaultScreen(Screen):
         title.size_hint_x = 1
         appbar.add_widget(title)
 
-        btn_theme = create_button("◐", height=46, font_size=18)
-        btn_theme.size_hint_x = None
-        btn_theme.width = dp(54)
-        btn_theme.bind(on_release=self.toggle_theme)
-        appbar.add_widget(btn_theme)
+        btn_bench = create_button("Bench", height=46, font_size=12,
+                                  icon="speedometer")
+        btn_bench.size_hint_x = None
+        btn_bench.width = dp(88)
+        btn_bench.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                     "algorithms"))
+        appbar.add_widget(btn_bench)
 
-        btn_verifier = create_button("srv", height=46, font_size=13)
+        btn_verifier = create_button("Vérif.", height=46, font_size=12,
+                                     icon="shield-check")
         btn_verifier.size_hint_x = None
-        btn_verifier.width = dp(64)
+        btn_verifier.width = dp(88)
         btn_verifier.bind(on_release=lambda *_: setattr(self.manager, "current",
                                                         "verifier"))
         appbar.add_widget(btn_verifier)
 
-        btn_lock = create_button("⏻", height=46, font_size=18)
+        btn_theme = create_button("", height=46, font_size=17,
+                                  icon="theme-light-dark")
+        btn_theme.size_hint_x = None
+        btn_theme.width = dp(44)
+        btn_theme.bind(on_release=self.toggle_theme)
+        appbar.add_widget(btn_theme)
+
+        btn_lock = create_button("", height=46, font_size=17, icon="lock")
         btn_lock.size_hint_x = None
-        btn_lock.width = dp(54)
+        btn_lock.width = dp(44)
         btn_lock.bind(on_release=self.lock_app)
         appbar.add_widget(btn_lock)
         self.root_layout.add_widget(appbar)
 
+        search_row = BoxLayout(size_hint=(1, None), height=dp(46),
+                               spacing=dp(8))
+        search_icon = Label(text=icons.glyph("magnify"),
+                            font_name=icons.FONT_NAME, font_size=sp(20),
+                            color=theme_colors()["GREY"],
+                            size_hint=(None, 1), width=dp(28))
+        search_row.add_widget(search_icon)
         self.field_search = create_input("Rechercher des comptes", height=46)
         self.field_search.bind(text=lambda w, t: self.apply_filter(t))
-        self.root_layout.add_widget(self.field_search)
+        search_row.add_widget(self.field_search)
+        self.root_layout.add_widget(search_row)
 
         self.list_container = BoxLayout(orientation="vertical", size_hint_y=None,
                                         spacing=dp(12), padding=[0, dp(4)])
@@ -494,7 +573,8 @@ class VaultScreen(Screen):
             "Aucun compte.\nAjoutez-en un avec le bouton +", 15, color_key="GREY")
         self.root_layout.add_widget(self.lbl_empty)
 
-        self.btn_add = create_button("+", height=dp(62), font_size=28, accent=True)
+        self.btn_add = create_button("", height=dp(62), font_size=28,
+                                     accent=True, icon="plus")
         self.btn_add.size_hint = (None, None)
         self.btn_add.width = dp(62)
         self.btn_add.pos_hint = {"right": 0.96}
@@ -553,8 +633,8 @@ class VaultScreen(Screen):
         content.add_widget(create_label(
             f"Supprimer le compte\n{account['service']} ?", 16))
         btns = BoxLayout(spacing=dp(10), size_hint=(1, None), height=dp(48))
-        btn_no = create_button("Annuler")
-        btn_yes = create_button("Supprimer", accent=True)
+        btn_no = create_button("Annuler", icon="close")
+        btn_yes = create_button("Supprimer", accent=True, icon="delete")
         btns.add_widget(btn_no)
         btns.add_widget(btn_yes)
         content.add_widget(btns)
@@ -574,15 +654,18 @@ class VaultScreen(Screen):
         content.add_widget(create_label("Ajouter un compte", 18, bold=True,
                                         halign="left"))
 
-        btn_scan = create_button("Scanner un code QR", accent=True)
+        btn_scan = create_button("Scanner un code QR", accent=True,
+                                 icon="qrcode")
         btn_scan.bind(on_release=lambda *_: self._go(popup, "scanner"))
         content.add_widget(btn_scan)
 
-        btn_manual = create_button("Saisir une clé de configuration")
+        btn_manual = create_button("Saisir une clé de configuration",
+                                   icon="keyboard")
         btn_manual.bind(on_release=lambda *_: self._go(popup, "add_account"))
         content.add_widget(btn_manual)
 
-        btn_cancel = create_button("Annuler", height=42, font_size=14)
+        btn_cancel = create_button("Annuler", height=42, font_size=14,
+                                   icon="close")
         btn_cancel.bind(on_release=popup.dismiss)
         content.add_widget(btn_cancel)
 
@@ -617,7 +700,7 @@ class AddAccountScreen(Screen):
         root = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(10))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("←", height=48, font_size=20)
+        back = create_button("", height=48, font_size=20, icon="arrow-left")
         back.size_hint_x = None
         back.width = dp(60)
         back.bind(on_release=lambda *_: setattr(self.manager, "current", "vault"))
@@ -653,7 +736,7 @@ class AddAccountScreen(Screen):
         root.add_widget(self.status)
         root.add_widget(Label(size_hint=(1, 1)))
 
-        self.btn_add = create_button("Ajouter", accent=True)
+        self.btn_add = create_button("Ajouter", accent=True, icon="plus")
         self.btn_add.bind(on_release=self.on_add)
         root.add_widget(self.btn_add)
         self.add_widget(root)
@@ -715,7 +798,7 @@ class ScannerScreen(Screen):
         root = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(10))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("←", height=48, font_size=20)
+        back = create_button("", height=48, font_size=20, icon="arrow-left")
         back.size_hint_x = None
         back.width = dp(60)
         back.bind(on_release=lambda *_: self.manager.current and
@@ -734,7 +817,8 @@ class ScannerScreen(Screen):
             "dans le cadre pour le scanner.", 14, color_key="GREY")
         root.add_widget(self.lbl_hint)
 
-        self.btn_import = create_button("Importer une image QR", accent=True)
+        self.btn_import = create_button("Importer une image QR", accent=True,
+                                        icon="image-multiple")
         self.btn_import.bind(on_release=self.open_filechooser)
         root.add_widget(self.btn_import)
 
@@ -851,7 +935,7 @@ class VerifierScreen(Screen):
         root.bind(minimum_height=root.setter("height"))
 
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("←", height=48, font_size=20)
+        back = create_button("", height=48, font_size=20, icon="arrow-left")
         back.size_hint_x = None
         back.width = dp(60)
         back.bind(on_release=lambda *_: setattr(self.manager, "current", "vault"))
@@ -871,7 +955,8 @@ class VerifierScreen(Screen):
         root.add_widget(self.field_identifiant)
         root.add_widget(self.spinner_algo)
 
-        self.btn_enroll = create_button("Générer le QR d'enrôlement", accent=True)
+        self.btn_enroll = create_button("Générer le QR d'enrôlement",
+                                        accent=True, icon="qrcode")
         self.btn_enroll.bind(on_release=self.on_enroll)
         root.add_widget(self.btn_enroll)
 
@@ -882,7 +967,8 @@ class VerifierScreen(Screen):
         root.add_widget(self.qr_slot)
 
         self.btn_push = create_button(
-            "Ajouter ce compte au coffre (simulation de scan)")
+            "Ajouter ce compte au coffre (simulation de scan)",
+            icon="plus")
         self.btn_push.bind(on_release=self.on_push_to_vault)
         root.add_widget(self.btn_push)
 
@@ -896,11 +982,12 @@ class VerifierScreen(Screen):
         root.add_widget(self.field_code)
 
         btns = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
-        self.btn_verify = create_button("Vérifier", accent=True)
+        self.btn_verify = create_button("Vérifier", accent=True,
+                                        icon="check")
         self.btn_verify.bind(on_release=self.on_verify)
-        self.btn_expired = create_button("Code expiré")
+        self.btn_expired = create_button("Code expiré", icon="timer")
         self.btn_expired.bind(on_release=self.on_test_expired)
-        self.btn_scenarios = create_button("Scénarios")
+        self.btn_scenarios = create_button("Scénarios", icon="test-tube")
         self.btn_scenarios.bind(on_release=self.on_run_scenarios)
         btns.add_widget(self.btn_verify)
         btns.add_widget(self.btn_expired)
@@ -1161,6 +1248,189 @@ class VerifierScreen(Screen):
 
 
 # ----------------------------------------------------------------------
+# Module 5 — BenchAlgorithms : comparaison des temps d'exécution
+# ----------------------------------------------------------------------
+
+class BenchBar(BoxLayout):
+    """Ligne de mesure : étiquette, barre dorée proportionnelle, valeur."""
+
+    def __init__(self, label_text, value_text, fraction, **kwargs):
+        super().__init__(**kwargs)
+        self.orientation = "horizontal"
+        self.size_hint = (1, None)
+        self.height = dp(30)
+        self.spacing = dp(8)
+
+        label = create_label(label_text, 13, color_key="GREY",
+                             halign="left")
+        label.size_hint_x = None
+        label.width = dp(160)
+        self.add_widget(label)
+
+        bar_widget = Widget(size_hint=(1, 1))
+
+        def paint(widget, *args):
+            widget.canvas.clear()
+            with widget.canvas:
+                Color(0.55, 0.53, 0.48, 0.22)
+                RoundedRectangle(pos=widget.pos, size=widget.size,
+                                 radius=[dp(6)])
+                Color(*accent_color())
+                RoundedRectangle(
+                    pos=widget.pos,
+                    size=(widget.width * max(0.02,
+                          min(1.0, fraction)), widget.height),
+                    radius=[dp(6)])
+
+        bar_widget.bind(pos=paint, size=paint)
+        self.add_widget(bar_widget)
+
+        value = create_label(value_text, 13, bold=True)
+        value.size_hint_x = None
+        value.width = dp(92)
+        self.add_widget(value)
+
+
+class AlgorithmsScreen(Screen):
+    """Comparaison mesurée des trois algorithmes cryptographiques."""
+
+    ALGO_NOTES = {
+        "RSA": "Signature du compteur — référence actuelle.",
+        "ELGAMAL": "Signature à aléa déterministe — log. discret.",
+        "KNAPSACK": "Somme de sous-ensemble — cassé (1982), pédagogique.",
+    }
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        scroll_root = ScrollView()
+        root = BoxLayout(orientation="vertical", padding=dp(20),
+                         spacing=dp(10), size_hint_y=None)
+        root.bind(minimum_height=root.setter("height"))
+
+        header = BoxLayout(size_hint=(1, None), height=dp(52),
+                           spacing=dp(8))
+        back = create_button("", height=48, font_size=20,
+                             icon="arrow-left")
+        back.size_hint_x = None
+        back.width = dp(60)
+        back.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                "vault"))
+        header.add_widget(back)
+        label = create_label("Algorithmes & temps", 18, bold=True,
+                             halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        root.add_widget(header)
+
+        root.add_widget(section_title("Les trois moteurs de LARACRYPT"))
+        colors = theme_colors()
+        for algo in ("RSA", "ELGAMAL", "KNAPSACK"):
+            row = BoxLayout(size_hint=(1, None), height=dp(30),
+                            spacing=dp(10))
+            glyph_label = Label(text=icons.glyph(icons.algorithm_icon(algo)),
+                                font_name=icons.FONT_NAME,
+                                font_size=sp(18), color=accent_color(),
+                                size_hint=(None, 1), width=dp(28))
+            row.add_widget(glyph_label)
+            name = create_label(ALGO_LABELS[algo], 14, bold=True,
+                                halign="left")
+            name.size_hint_x = None
+            name.width = dp(130)
+            row.add_widget(name)
+            note = create_label(self.ALGO_NOTES[algo], 12,
+                                color_key="GREY", halign="left")
+            note.size_hint_x = 1
+            row.add_widget(note)
+            root.add_widget(row)
+
+        root.add_widget(section_title("Comparaison mesurée"))
+        self.btn_run = create_button("Lancer la comparaison",
+                                     accent=True, icon="speedometer")
+        self.btn_run.bind(on_release=self.on_run)
+        root.add_widget(self.btn_run)
+
+        self.status = create_status()
+        root.add_widget(self.status)
+
+        self.results_box = BoxLayout(orientation="vertical",
+                                     size_hint_y=None, spacing=dp(6))
+        self.results_box.bind(
+            minimum_height=self.results_box.setter("height"))
+        root.add_widget(self.results_box)
+
+        root.add_widget(create_label(
+            "Mesures moyennes sur plusieurs fenêtres de 30 s ; les temps"
+            " varient selon l'appareil. La génération des clés ElGamal"
+            " (premier sûr) peut prendre plusieurs secondes.",
+            12, color_key="GREY", halign="left"))
+
+        scroll_root.add_widget(root)
+        self.add_widget(scroll_root)
+
+    def on_pre_enter(self, *args):
+        self.results_box.clear_widgets()
+        self.status.text = ""
+
+    def on_run(self, instance):
+        self.btn_run.disabled = True
+        self.status.text = ("Mesure en cours… (la génération des clés "
+                            "ElGamal peut prendre plusieurs secondes)")
+        self.status.color = theme_colors()["GREY"]
+        self.results_box.clear_widgets()
+        App.get_running_app().run_async(benchmark.run_all,
+                                        self._on_results, 8)
+
+    def _on_results(self, task):
+        self.btn_run.disabled = False
+        if task.error is not None:
+            self.status.text = f"Échec du benchmark : {task.error}"
+            self.status.color = STATUS_ERROR
+            return
+
+        results = task.result
+        iterations = results[0]["iterations"] if results else 0
+        self.status.text = (f"Temps moyens mesurés sur "
+                            f"{iterations} fenêtres de 30 s")
+        self.status.color = STATUS_OK
+
+        maxima = {key: max(row[key] for row in results)
+                  for key in ("keygen_ms", "gen_avg_ms", "verify_avg_ms")}
+
+        self.results_box.clear_widgets()
+        for row in results:
+            algo = row["algo"]
+            header = BoxLayout(size_hint=(1, None), height=dp(28),
+                               spacing=dp(8))
+            glyph_label = Label(
+                text=icons.glyph(icons.algorithm_icon(algo)),
+                font_name=icons.FONT_NAME, font_size=sp(16),
+                color=accent_color(), size_hint=(None, 1),
+                width=dp(24))
+            header.add_widget(glyph_label)
+            name = create_label(
+                f"{ALGO_LABELS[algo]} — clés {row['keygen_ms']:.1f} ms",
+                14, bold=True, halign="left")
+            name.size_hint_x = 1
+            header.add_widget(name)
+            self.results_box.add_widget(header)
+
+            self.results_box.add_widget(BenchBar(
+                "Génération du code",
+                f"{row['gen_avg_ms']:.2f} ms",
+                row["gen_avg_ms"] / maxima["gen_avg_ms"]))
+            self.results_box.add_widget(BenchBar(
+                "Vérification indépendante",
+                f"{row['verify_avg_ms']:.2f} ms",
+                row["verify_avg_ms"] / maxima["verify_avg_ms"]))
+            self.results_box.add_widget(BenchBar(
+                "Génération des clés",
+                f"{row['keygen_ms']:.1f} ms",
+                row["keygen_ms"] / maxima["keygen_ms"]))
+            self.results_box.add_widget(Label(size_hint=(1, None),
+                                              height=dp(10)))
+
+
+# ----------------------------------------------------------------------
 # Application
 # ----------------------------------------------------------------------
 
@@ -1181,6 +1451,7 @@ class LARACRYPTApp(App):
         self.sm.add_widget(AddAccountScreen(name="add_account"))
         self.sm.add_widget(ScannerScreen(name="scanner"))
         self.sm.add_widget(VerifierScreen(name="verifier"))
+        self.sm.add_widget(AlgorithmsScreen(name="algorithms"))
         self.sm.current = "welcome"
 
         return self.sm
@@ -1228,6 +1499,7 @@ class LARACRYPTApp(App):
         self.sm.add_widget(AddAccountScreen(name="add_account"))
         self.sm.add_widget(ScannerScreen(name="scanner"))
         self.sm.add_widget(VerifierScreen(name="verifier"))
+        self.sm.add_widget(AlgorithmsScreen(name="algorithms"))
         self.sm.current = current if self.sm.has_screen(current) else "welcome"
 
     # --- Threads ---------------------------------------------------------

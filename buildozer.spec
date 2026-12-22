@@ -18,10 +18,10 @@ package.domain = org.laracrypt
 source.dir = .
 
 # (list) Source files to include (leave empty to include all the files)
-source.include_exts = py,png,jpg,kv,atlas
+source.include_exts = py,png,jpg,kv,atlas,ttf
 
 # (list) List of inclusions using pattern matching
-source.include_patterns = main.py,mobile/*,shared/*
+source.include_patterns = main.py,mobile/*,shared/*,assets/*
 
 # (list) Source files to exclude (leave empty to not exclude anything)
 #source.exclude_exts = spec
