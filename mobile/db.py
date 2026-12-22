@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     keys        TEXT NOT NULL,
     created_at  REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS security (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -92,10 +97,14 @@ class AppDatabase:
         Renvoie (ok, user_dict_ou_None, message).
         """
         identifier = (identifier or "").strip()
-        row = self._conn.execute(
-            "SELECT * FROM users WHERE email = ? OR username = ?",
-            (identifier, identifier),
-        ).fetchone()
+        if identifier:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE email = ? OR username = ?",
+                (identifier, identifier),
+            ).fetchone()
+        else:
+            # Un seul profil local : l'identifiant devient facultatif.
+            row = self._conn.execute("SELECT * FROM users").fetchone()
 
         if row is None:
             return False, None, "Aucun compte local avec cet identifiant."
@@ -111,6 +120,36 @@ class AppDatabase:
     def has_users(self) -> bool:
         row = self._conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
         return row["n"] > 0
+
+    # ------------------------------------------------------------------
+    # Données de sécurité locales (PIN), toujours hachées
+    # ------------------------------------------------------------------
+
+    def set_security(self, key: str, value: str):
+        """Stocke une donnée sensible (PIN) hachée PBKDF2, jamais en clair."""
+        salt = secrets.token_hex(16)
+        stored = salt + "$" + _hash_password(value, salt)
+        self._conn.execute(
+            "INSERT INTO security (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, stored),
+        )
+        self._conn.commit()
+
+    def check_security(self, key: str, value: str) -> bool:
+        row = self._conn.execute(
+            "SELECT value FROM security WHERE key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return False
+        salt, expected = row["value"].split("$", 1)
+        return secrets.compare_digest(_hash_password(value, salt), expected)
+
+    def has_security(self, key: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM security WHERE key = ?", (key,)
+        ).fetchone()
+        return row is not None
 
     # ------------------------------------------------------------------
     # Module 2 : AuthenticatorVault (comptes 2FA)

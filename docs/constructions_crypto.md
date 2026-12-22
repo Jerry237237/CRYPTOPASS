@@ -1,8 +1,8 @@
 # Constructions cryptographiques des codes LARACRYPT
 
-**Version 1 — Phase 1 du développement.** Ce document décrit rigoureusement
-la manière dont les trois cryptosystèmes expérimentaux de LARACRYPT —
-RSA, ElGamal et le sac à dos de Merkle-Hellman — servent à produire et à
+**Version 1 - Phase 1 du développement.** Ce document décrit rigoureusement
+la manière dont les trois cryptosystèmes expérimentaux de LARACRYPT -
+RSA, ElGamal et le sac à dos de Merkle-Hellman - servent à produire et à
 vérifier un code d'authentification à six chiffres renouvelé toutes les
 30 secondes. Il est destiné à servir de base à la rédaction de l'article
 scientifique du projet.
@@ -12,7 +12,7 @@ scientifique du projet.
 > sac à dos 32 éléments) sont volontairement réduits pour rester rapides
 > sur téléphone. Ils ne atteignent pas les niveaux de sécurité recommandés
 > aujourd'hui (RSA ≥ 2048 bits) et le sac à dos de Merkle-Hellman est
-> **cassé par Shamir (1982)** : il ne doit jamais protéger un compte réel.
+> **rendu vulnérable par l'attaque de Shamir (1982)** : il ne doit jamais protéger un compte réel.
 > Pour un usage de production, HOTP/TOTP (RFC 4226/6238) avec HMAC-SHA1/256
 > reste la référence.
 
@@ -67,9 +67,9 @@ chaque cryptosystème (vérification de signature ou déchiffrement), puis
 vérifie que le code soumis est bien la réduction de `P`. C'est la
 distinction fondamentale entre :
 
-- **génération** (flux B, `otp_engine.generate_otp`) — utilise la clé
+- **génération** (flux B, `otp_engine.generate_otp`) - utilise la clé
   privée, produit code + preuve ;
-- **vérification** (flux indépendant, `verifier.verify_proof`) —
+- **vérification** (flux indépendant, `verifier.verify_proof`) -
   n'utilise que la voie publique et la preuve, ne « devine » pas le code.
 
 ### 1.4 Fraîcheur et anti-rejeu
@@ -80,7 +80,7 @@ est refusé avec le motif `EXPIRED`. Si l'application tient un journal des
 compteurs déjà consommés (paramètre `used_counters`), un compteur déjà
 vu est refusé avec le motif `REPLAYED`. Les constructions étant
 déterministes par fenêtre, ce journal est le seul moyen de détecter un
-rejeu dans la fenêtre courante — limite commune à HOTP/TOTP.
+rejeu dans la fenêtre courante - limite commune à HOTP/TOTP.
 
 ---
 
@@ -154,9 +154,9 @@ générateur / vérificateur exigée du projet.
 |---|---|---|
 | `q` | premier | 191 bits |
 | `p = 2q + 1` | premier sûr, module | 192 bits |
-| `g` | générateur du sous-groupe d'ordre `q` | — |
-| `x ∈ ]1, q[` | clé privée | — |
-| `y = g^x mod p` | clé publique | — |
+| `g` | générateur du sous-groupe d'ordre `q` | - |
+| `x ∈ ]1, q[` | clé privée | - |
+| `y = g^x mod p` | clé publique | - |
 
 Génération : `shared/crypto/elgamal.py::generate_keypair(bits=384)` (p
 sur 384 bits → q sur 383 bits ; l'important est la structure premier sûr).
@@ -165,7 +165,7 @@ sur 384 bits → q sur 383 bits ; l'important est la structure premier sûr).
 ### 3.2 Construction du code
 
 Le code ElGamal est une **signature d'ElGamal à aléa déterministe**
-(l'aléa `k` est dérivé du compteur au lieu d'être tiré au sort —
+(l'aléa `k` est dérivé du compteur au lieu d'être tiré au sort -
 principe de RFC 6979 appliqué à ElGamal) :
 
 ```
@@ -223,7 +223,7 @@ logarithme discret que la signature rend vérifiable publiquement.
 |---|---|---|
 | `w` | suite supercroissante : `w[i] > Σ w[0..i−1]` | 32 éléments |
 | `q` | premier, `q > Σ w` | ~560 bits |
-| `r` | inversible mod `q` (`gcd(r, q) = 1`) | — |
+| `r` | inversible mod `q` (`gcd(r, q) = 1`) | - |
 | `b[i] = r·w[i] mod q` | clé publique (sac à dos dur) | 32 éléments |
 
 Génération : `shared/crypto/knapsack.py::generate_keypair(length=32,
@@ -236,7 +236,7 @@ Le sac à dos de Merkle-Hellman n'a pas de mécanisme de signature : on
 utilise donc le **chiffrement du compteur** comme preuve. C'est
 cohérent ici parce que le message est public (`t` est connu de tous) :
 ce que la preuve démontre, c'est que le porteur des paramètres privés
-`(w, q, r)` a transformé les bits de `t` — seul lui peut produire un
+`(w, q, r)` a transformé les bits de `t` - seul lui peut produire un
 chiffré dont le déchiffrement redonne exactement ces bits.
 
 ```
@@ -251,7 +251,7 @@ Comme `t < 2³²` et que la suite supercroissante de 32 éléments tient sur
 ### 4.3 Vérification indépendante
 
 Le vérificateur reçoit `(P, C, t')` et les paramètres **privés** `(w, q, r)`
-— dans la simulation LARACRYPT, le « serveur » est le même téléphone et
+- dans la simulation LARACRYPT, le « serveur » est le même téléphone et
 détient les paramètres du compte ; l'important est qu'il ne réexécute
 pas le chiffrement :
 
@@ -268,9 +268,9 @@ La voie de vérification (déchiffrement + résolution gloutonne) est
 mathématiquement distincte de la voie de génération (somme de
 sous-ensemble sur `b`) : elle ne refait pas le même calcul.
 
-### 4.4 Limites de sécurité — algorithme cassé
+### 4.4 Limites de sécurité
 
-- **Le sac à dos de Merkle-Hellman est cassé** : l'attaque de Shamir
+- **Le sac à dos de Merkle-Hellman est historiquement vulnérable** : l'attaque de Shamir
   (1982, brisure polynomiale sur le modulo réduit) et les attaques par
   réduction de réseau de type LLL (Lenstra–Lenstra–Lovász, 1982)
   retrouvent la clé privée à partir de la clé publique. Aucune variante
@@ -297,7 +297,7 @@ sous-ensemble sur `b`) : elle ne refait pas le même calcul.
 | Vérification | `P^e ≡ H(m) (mod n)` | `g^h ≡ y^r·r^s (mod p)` | déchiffrement `r⁻¹` + glouton |
 | Clé du vérificateur | `(n, e)` | `(p, q, g, y)` | `(w, q, r)` (simulation) |
 | Clé de génération | `d` | `x` (et `k` dérivé) | `(w, q, r)` |
-| Statut | périmètre expérimental (512 bits) | périmètre expérimental (384 bits) | **cassé (Shamir 1982)** — pédagogique |
+| Statut | périmètre expérimental (512 bits) | périmètre expérimental (384 bits) | **historiquement vulnérable (Shamir 1982)** - pédagogique |
 
 ## 6. Limites communes à déclarer dans l'article
 
@@ -312,6 +312,6 @@ sous-ensemble sur `b`) : elle ne refait pas le même calcul.
 4. **Horloge locale** : la génération dépend de l'horloge du téléphone ;
    une horloge fausse décale `t`. L'application doit avertir
    l'utilisateur (prévu au §16 du cahier des charges).
-5. **Paramètres réduits** : 512/384 bits et sac à dos cassé — le projet
+5. **Paramètres réduits** : 512/384 bits et sac à dos historiquement vulnérable - le projet
    démontre une *architecture* (génération ≠ vérification, preuve
    vérifiable publiquement), pas une sécurité de production.

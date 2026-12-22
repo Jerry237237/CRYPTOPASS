@@ -1,17 +1,17 @@
-"""LARACRYPT — Authenticator 2FA hors ligne.
+"""LARACRYPT - Authenticator 2FA hors ligne.
 
 Simulation d'une application d'authentification à deux facteurs (type
 Google Authenticator) entièrement hors ligne :
 
-  Module 1 — AuthLock            : verrouillage local (inscription /
+  Module 1 - AuthLock            : verrouillage local (inscription /
                                    connexion e-mail ou nom d'utilisateur)
-  Module 2 — AuthenticatorVault  : comptes enrôlés et codes 6 chiffres
+  Module 2 - AuthenticatorVault  : comptes enrôlés et codes 6 chiffres
                                    renouvelés toutes les 30 secondes,
                                    dérivés de RSA, ElGamal ou du sac à
                                    dos de Merkle-Hellman
-  Module 3 — QRBridge            : génération et lecture de QR codes
+  Module 3 - QRBridge            : génération et lecture de QR codes
                                    d'enrôlement (repli : saisie manuelle)
-  Module 4 — ServerVerifier      : simulateur de service distant qui
+  Module 4 - ServerVerifier      : simulateur de service distant qui
                                    enrôle et vérifie les codes
 
 Persistance : SQLite locale (aucun serveur, aucune base distante).
@@ -32,6 +32,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.filechooser import FileChooserIconView
 from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.gridlayout import GridLayout
 from kivy.uix.image import AsyncImage, Image
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
@@ -40,7 +41,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
-from kivy.graphics import Color, RoundedRectangle
+from kivy.graphics import Color, Ellipse, RoundedRectangle
 
 from mobile.db import AppDatabase
 from mobile import otp_engine
@@ -55,38 +56,58 @@ ALGO_LABELS = {
     "KNAPSACK": "Merkle-Hellman",
 }
 
+# Palette du cahier UI/UX LARACRYPT (valeurs hex exactes).
 THEMES = {
     "clair": {
-        "BACKGROUND": (0.973, 0.965, 0.949, 1),
-        "CARD": (1, 1, 1, 1),
-        "FIELD": (0.941, 0.929, 0.902, 1),
-        "TEXT": (0.13, 0.12, 0.10, 1),
-        "GREY": (0.50, 0.47, 0.42, 1),
+        "BACKGROUND": (0.969, 0.973, 0.980, 1),   # F7F8FA
+        "CARD": (1, 1, 1, 1),                     # FFFFFF
+        "FIELD": (0.949, 0.957, 0.969, 1),        # champ #F2F4F7
+        "TEXT": (0.090, 0.169, 0.271, 1),         # 172B45
+        "GREY": (0.408, 0.451, 0.525, 1),         # 687386
+        "BORDER": (0.867, 0.886, 0.910, 1),       # DDE2E8
     },
     "sombre": {
-        "BACKGROUND": (0.043, 0.043, 0.055, 1),
-        "CARD": (0.110, 0.110, 0.145, 1),
-        "FIELD": (0.165, 0.165, 0.210, 1),
-        "TEXT": (0.94, 0.93, 0.90, 1),
-        "GREY": (0.66, 0.64, 0.60, 1),
+        "BACKGROUND": (0.063, 0.075, 0.094, 1),   # 101318
+        "CARD": (0.110, 0.133, 0.169, 1),         # 1C222B
+        "FIELD": (0.165, 0.192, 0.231, 1),
+        "TEXT": (0.957, 0.965, 0.976, 1),         # F4F6F9
+        "GREY": (0.663, 0.698, 0.749, 1),         # A9B2BF
+        "BORDER": (0.188, 0.224, 0.275, 1),       # 303946
     },
 }
 
-# Or LARACRYPT : or profond sur thème clair, or lumineux sur fond noir.
+# Couleur principale : bleu 2670D9 (clair) / 4285E8 (sombre).
 ACCENTS = {
-    "clair": (0.620, 0.471, 0.106, 1),
-    "sombre": (0.851, 0.686, 0.255, 1),
+    "clair": (0.149, 0.439, 0.851, 1),
+    "sombre": (0.259, 0.522, 0.910, 1),
 }
 
-# Texte posé sur un fond accentué (or) : blanc sur or foncé,
-# noir sur or clair.
+# Texte posé sur un fond accentué (bleu) : blanc.
 ACCENT_TEXT = {
     "clair": (1, 1, 1, 1),
-    "sombre": (0.10, 0.08, 0.02, 1),
+    "sombre": (1, 1, 1, 1),
 }
 
-STATUS_OK = (0.20, 0.65, 0.35, 1)
-STATUS_ERROR = (0.85, 0.25, 0.25, 1)
+STATUS_OK = (0.149, 0.608, 0.404, 1)     # 269B67
+STATUS_WARN = (0.894, 0.604, 0.208, 1)   # E49A35
+STATUS_ERROR = (0.851, 0.294, 0.294, 1)  # D94B4B
+
+# Badges d'algorithme : RSA bleu clair, ElGamal violet clair,
+# Merkle-Hellman vert clair (fond, texte) par thème.
+BADGE_COLORS = {
+    "RSA": {
+        "clair": ((0.839, 0.902, 0.984, 1), (0.114, 0.310, 0.620, 1)),
+        "sombre": ((0.145, 0.235, 0.376, 1), (0.565, 0.753, 0.965, 1)),
+    },
+    "ELGAMAL": {
+        "clair": ((0.906, 0.871, 0.980, 1), (0.357, 0.243, 0.659, 1)),
+        "sombre": ((0.235, 0.196, 0.361, 1), (0.784, 0.706, 0.961, 1)),
+    },
+    "KNAPSACK": {
+        "clair": ((0.851, 0.949, 0.890, 1), (0.118, 0.478, 0.298, 1)),
+        "sombre": ((0.153, 0.278, 0.216, 1), (0.557, 0.847, 0.690, 1)),
+    },
+}
 
 _current_theme = {"mode": "clair"}
 
@@ -158,6 +179,7 @@ def create_button(text, height=52, font_size=16, accent=False, icon=None):
         content.add_widget(row)
         btn.add_widget(content)
         btn.label_text = text_label
+        btn.glyph_label = glyph_label
 
     return btn
 
@@ -166,6 +188,26 @@ def create_glyph_button(icon_name, height=46, font_size=20, accent=False):
     """Bouton contenant uniquement une icône."""
     return create_button("", height=height, font_size=font_size,
                          accent=accent, icon=icon_name)
+
+
+def create_badge(algo):
+    """Pastille arrondie colorée identifiant l'algorithme du compte."""
+    palette = BADGE_COLORS.get(algo, BADGE_COLORS["RSA"])[_current_theme["mode"]]
+    pill = BoxLayout(size_hint=(None, 1), width=dp(116))
+
+    def paint(widget, *args):
+        widget.canvas.before.clear()
+        with widget.canvas.before:
+            Color(*palette[0])
+            RoundedRectangle(pos=widget.pos, size=widget.size,
+                             radius=[dp(10)])
+
+    pill.bind(pos=paint, size=paint)
+    label = create_label(ALGO_LABELS.get(algo, algo), 12, bold=True,
+                         halign="center")
+    label.color = palette[1]
+    pill.add_widget(label)
+    return pill
 
 
 def create_input(hint, password=False, height=52):
@@ -235,7 +277,7 @@ class Task:
 
 
 # ----------------------------------------------------------------------
-# Module 1 — AuthLock : écrans de verrouillage local
+# Module 1 - AuthLock : écrans de verrouillage local
 # ----------------------------------------------------------------------
 
 class WelcomeScreen(Screen):
@@ -249,7 +291,11 @@ class WelcomeScreen(Screen):
 
         root.add_widget(create_label("Bienvenue dans\nLARACRYPT", 28, bold=True))
         root.add_widget(create_label(
-            "Simulateur 2FA : RSA, Merkle-Hellman\n& ElGamal", 15, color_key="GREY"))
+            "Votre authentificateur cryptographique hors ligne",
+            15, color_key="GREY"))
+        root.add_widget(create_label(
+            "RSA, ElGamal et Sac à dos (Merkle-Hellman)", 13,
+            color_key="GREY"))
 
         root.add_widget(Label(size_hint=(1, 1)))
 
@@ -275,40 +321,134 @@ class WelcomeScreen(Screen):
         if App.get_running_app().db.has_users():
             self.manager.current = "login"
         else:
-            self.manager.current = "register"
+            self.manager.current = "features"
 
     def on_guest(self, instance):
         App.get_running_app().enter_vault()
 
 
+class FeaturesScreen(Screen):
+    """Page 2 : présentation des fonctionnalités."""
+
+    BLOCKS = [
+        ("key-variant", "Authentification cryptographique",
+         "Générez vos codes avec RSA, ElGamal et Merkle-Hellman."),
+        ("account-group", "Gestion de vos comptes",
+         "Centralisez et gérez vos différents comptes dans une seule application."),
+        ("qrcode", "Transfert hors ligne",
+         "Transférez vos comptes entre téléphones sans connexion Internet."),
+    ]
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        scroll_root = ScrollView()
+        root = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(16),
+                         size_hint_y=None)
+        root.bind(minimum_height=root.setter("height"))
+
+        header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        back = create_button("Retour", height=48, font_size=14,
+                             icon="arrow-left")
+        back.size_hint_x = None
+        back.width = dp(110)
+        back.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                "welcome"))
+        header.add_widget(back)
+        label = create_label("Découvrez LARACRYPT", 18, bold=True,
+                             halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        root.add_widget(header)
+
+        for icon_name, title, text in self.BLOCKS:
+            row = BoxLayout(size_hint=(1, None), height=dp(72),
+                            spacing=dp(14))
+            row.add_widget(self._icon_circle(icon_name))
+            column = BoxLayout(orientation="vertical", spacing=dp(4),
+                               size_hint=(1, None), height=dp(72))
+            t = create_label(title, 15, bold=True, halign="left")
+            d = create_label(text, 13, color_key="GREY", halign="left")
+            column.add_widget(t)
+            column.add_widget(d)
+            row.add_widget(column)
+            root.add_widget(row)
+
+        root.add_widget(create_label("Étape 1 sur 5", 13,
+                                     color_key="GREY"))
+
+        btn_prev = create_button("Précédent", icon="chevron-left")
+        btn_prev.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                    "welcome"))
+        root.add_widget(btn_prev)
+
+        btn_next = create_button("Continuer", accent=True,
+                                 icon="chevron-right")
+        btn_next.bind(on_release=self.on_continue)
+        root.add_widget(btn_next)
+
+        scroll_root.add_widget(root)
+        self.add_widget(scroll_root)
+
+    def _icon_circle(self, icon_name, diameter=56):
+        """Cercle bleu pâle contenant une icône."""
+        holder = BoxLayout(size_hint=(None, None),
+                           size=(dp(diameter), dp(diameter)))
+
+        def paint(widget, *args):
+            widget.canvas.before.clear()
+            with widget.canvas.before:
+                Color(*accent_color()[:3], 0.14)
+                Ellipse(pos=widget.pos, size=widget.size)
+
+        holder.bind(pos=paint, size=paint)
+        holder.add_widget(Label(text=icons.glyph(icon_name),
+                                font_name=icons.FONT_NAME,
+                                font_size=sp(26),
+                                color=accent_color()))
+        return holder
+
+    def on_continue(self, instance):
+        self.manager.current = "register"
+
+
 class RegisterScreen(Screen):
+    """Page 4 : création du coffre local (mot de passe + robustesse)."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(12))
 
-        header = self._header("Créer le verrou local")
+        header = self._header("Sécurisez votre coffre")
         root.add_widget(header)
 
-        self.field_email = create_input("Adresse e-mail")
-        self.field_username = create_input("Nom d'utilisateur")
-        self.field_password = create_input("Mot de passe", password=True)
-        self.field_confirm = create_input("Confirmer le mot de passe", password=True)
+        root.add_widget(create_label(
+            "Créez un mot de passe pour protéger vos comptes et vos "
+            "paramètres cryptographiques.", 14, color_key="GREY",
+            halign="left"))
+
+        self.field_password = self._password_field("Mot de passe")
+        self.field_confirm = self._password_field("Confirmer le mot de passe")
+        root.add_widget(self.field_password["row"])
+        root.add_widget(self.field_confirm["row"])
+
+        self.lbl_strength = create_label("", 13, color_key="GREY",
+                                         halign="left")
+        root.add_widget(self.lbl_strength)
+        self.field_password["input"].bind(text=self._on_password_changed)
+
         self.status = create_status()
-
-        for widget in (self.field_email, self.field_username,
-                       self.field_password, self.field_confirm):
-            root.add_widget(widget)
         root.add_widget(self.status)
-        root.add_widget(Label(size_hint=(1, 1)))
 
-        btn = create_button("Créer le compte", accent=True, icon="check")
+        btn = create_button("Créer mon coffre", accent=True,
+                            icon="shield-lock-outline")
         btn.bind(on_release=self.on_submit)
         root.add_widget(btn)
         self.add_widget(root)
 
     def _header(self, title):
         header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
-        back = create_button("Retour", height=48, font_size=14, icon="arrow-left")
+        back = create_button("Retour", height=48, font_size=14,
+                             icon="arrow-left")
         back.size_hint_x = None
         back.width = dp(110)
         back.bind(on_release=self.go_back)
@@ -318,22 +458,281 @@ class RegisterScreen(Screen):
         header.add_widget(label)
         return header
 
+    def _password_field(self, hint):
+        """Champ mot de passe avec bascule afficher / masquer (icône œil)."""
+        row = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        input_field = create_input(hint, password=True)
+        row.add_widget(input_field)
+        eye = create_glyph_button("eye", height=46, font_size=18)
+        eye.size_hint_x = None
+        eye.width = dp(48)
+        row.add_widget(eye)
+
+        def toggle(instance):
+            input_field.password = not input_field.password
+            eye.glyph_label.text = icons.glyph(
+                "eye-off" if input_field.password else "eye")
+
+        eye.bind(on_release=toggle)
+        return {"row": row, "input": input_field}
+
+    @staticmethod
+    def _strength(password):
+        score = 0
+        if len(password) >= 8:
+            score += 1
+        if len(password) >= 12:
+            score += 1
+        if (any(c.islower() for c in password)
+                and any(c.isupper() for c in password)):
+            score += 1
+        if any(c.isdigit() for c in password):
+            score += 1
+        if any(not c.isalnum() for c in password):
+            score += 1
+        return score
+
+    def _on_password_changed(self, instance, value):
+        score = self._strength(value)
+        texts = ["Trop court", "Robustesse faible", "Robustesse moyenne",
+                 "Bonne robustesse", "Excellente robustesse"]
+        colors_ = [STATUS_ERROR, STATUS_ERROR, STATUS_WARN, STATUS_OK,
+                   STATUS_OK]
+        if not value:
+            self.lbl_strength.text = ""
+            return
+        self.lbl_strength.text = texts[score]
+        self.lbl_strength.color = colors_[score]
+
     def go_back(self, *_):
-        self.manager.current = "welcome"
+        self.manager.current = "features"
 
     def on_submit(self, instance):
-        if self.field_password.text != self.field_confirm.text:
+        password = self.field_password["input"].text
+        confirm = self.field_confirm["input"].text
+        if len(password) < 4:
+            self.status.text = "Le mot de passe doit contenir au moins 4 caractères."
+            self.status.color = STATUS_ERROR
+            return
+        if password != confirm:
             self.status.text = "Les mots de passe ne correspondent pas."
             self.status.color = STATUS_ERROR
             return
 
+        # Un seul profil local de coffre : identifiants internes fixes,
+        # la protection repose sur le mot de passe (haché PBKDF2).
         ok, message = App.get_running_app().db.register_user(
-            self.field_email.text, self.field_username.text, self.field_password.text
-        )
+            "lara@laracrypt.local", "lara", password)
         self.status.text = message
         self.status.color = STATUS_OK if ok else STATUS_ERROR
         if ok:
-            Clock.schedule_once(lambda *_: App.get_running_app().enter_vault(), 0.4)
+            self.manager.current = "pin"
+
+
+class PinScreen(Screen):
+    """Page 5 : code PIN à 4 ou 6 chiffres, stocké haché (jamais en clair)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.pin = ""
+        self.first_pin = None
+
+        root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(10))
+
+        header = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
+        back = create_button("Retour", height=48, font_size=14,
+                             icon="arrow-left")
+        back.size_hint_x = None
+        back.width = dp(110)
+        back.bind(on_release=lambda *_: setattr(self.manager, "current",
+                                                "register"))
+        header.add_widget(back)
+        label = create_label("Ajouter un code PIN", 18, bold=True,
+                             halign="left")
+        label.size_hint_x = 1
+        header.add_widget(label)
+        root.add_widget(header)
+
+        self.lbl_hint = create_label(
+            "Votre code PIN permettra de déverrouiller rapidement "
+            "LARACRYPT. Choisissez 4 ou 6 chiffres.", 14,
+            color_key="GREY", halign="left")
+        root.add_widget(self.lbl_hint)
+
+        self.lbl_pin = Label(text="", font_size=sp(30), bold=True,
+                             color=theme_colors()["TEXT"],
+                             size_hint=(1, None), height=dp(54))
+        root.add_widget(self.lbl_pin)
+
+        pad = GridLayout(cols=3, spacing=dp(10), size_hint=(1, None),
+                         height=dp(300))
+        for digit in "123456789":
+            pad.add_widget(self._digit_button(digit))
+        pad.add_widget(self._digit_button("C"))
+        pad.add_widget(self._digit_button("0"))
+        pad.add_widget(self._digit_button("back"))
+        root.add_widget(pad)
+
+        self.status = create_status()
+        root.add_widget(self.status)
+
+        btn = create_button("Continuer", accent=True, icon="chevron-right")
+        btn.bind(on_release=self.on_continue)
+        root.add_widget(btn)
+        self.add_widget(root)
+
+    def _digit_button(self, value):
+        if value == "back":
+            btn = create_button("", height=64, font_size=22,
+                                icon="backspace")
+        elif value == "C":
+            btn = create_button("C", height=64, font_size=20)
+        else:
+            btn = create_button(value, height=64, font_size=22)
+        btn.bind(on_release=lambda *_: self._on_key(value))
+        return btn
+
+    def _on_key(self, value):
+        if value == "C":
+            self.pin = ""
+        elif value == "back":
+            self.pin = self.pin[:-1]
+        elif len(self.pin) < 6:
+            self.pin += value
+        self.lbl_pin.text = "•  " * len(self.pin)
+
+    def on_pre_enter(self, *args):
+        self.pin = ""
+        self.first_pin = None
+        self.lbl_pin.text = ""
+        self.status.text = ""
+        self.lbl_hint.text = ("Votre code PIN permettra de déverrouiller "
+                              "rapidement LARACRYPT. Choisissez 4 ou 6 "
+                              "chiffres.")
+
+    def on_continue(self, instance):
+        if len(self.pin) not in (4, 6):
+            self.status.text = "Le code doit contenir 4 ou 6 chiffres."
+            self.status.color = STATUS_ERROR
+            return
+        if self.first_pin is None:
+            self.first_pin = self.pin
+            self.pin = ""
+            self.lbl_pin.text = ""
+            self.lbl_hint.text = "Confirmez votre code PIN."
+            self.status.text = ""
+            return
+        if self.pin != self.first_pin:
+            self.first_pin = None
+            self.pin = ""
+            self.lbl_pin.text = ""
+            self.lbl_hint.text = ("Les codes ne correspondaient pas. "
+                                  "Choisissez un nouveau code.")
+            return
+        App.get_running_app().db.set_security("pin", self.first_pin)
+        self.status.text = "Code PIN enregistré."
+        self.status.color = STATUS_OK
+        self.pin = ""
+        self.first_pin = None
+        self.lbl_pin.text = ""
+        Clock.schedule_once(
+            lambda *_: setattr(self.manager, "current", "biometric"), 0.5)
+
+
+class BiometricScreen(Screen):
+    """Page 6 : activation facultative de la biométrie Android."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(14))
+
+        root.add_widget(Label(size_hint=(1, 0.2)))
+
+        icon_holder = BoxLayout(size_hint=(None, None),
+                                size=(dp(96), dp(96)),
+                                pos_hint={"center_x": 0.5})
+
+        def paint(widget, *args):
+            widget.canvas.before.clear()
+            with widget.canvas.before:
+                Color(*accent_color()[:3], 0.14)
+                Ellipse(pos=widget.pos, size=widget.size)
+
+        icon_holder.bind(pos=paint, size=paint)
+        glyph_label = Label(text=icons.glyph("fingerprint"),
+                            font_name=icons.FONT_NAME, font_size=sp(52),
+                            color=accent_color())
+        icon_holder.add_widget(glyph_label)
+        root.add_widget(icon_holder)
+
+        root.add_widget(create_label("Déverrouillage biométrique", 22, bold=True))
+        root.add_widget(create_label(
+            "Utilisez votre empreinte digitale pour accéder rapidement "
+            "à votre coffre.", 14, color_key="GREY"))
+        root.add_widget(create_label(
+            "Facultatif : le code PIN et le mot de passe restent toujours "
+            "disponibles en secours.", 13, color_key="GREY"))
+
+        root.add_widget(Label(size_hint=(1, 0.4)))
+
+        self.btn_enable = create_button("Activer la biométrie", accent=True,
+                                        icon="fingerprint")
+        self.btn_enable.bind(on_release=self.on_enable)
+        root.add_widget(self.btn_enable)
+
+        btn_later = create_button("Plus tard", icon="chevron-right")
+        btn_later.bind(on_release=self.on_later)
+        root.add_widget(btn_later)
+
+        self.status = create_status()
+        root.add_widget(self.status)
+        self.add_widget(root)
+
+    def on_pre_enter(self, *args):
+        self.btn_enable.disabled = False
+        self.status.text = ""
+
+    def on_enable(self, instance):
+        App.get_running_app().save_settings({"biometric": True})
+        self.status.text = ("Préférence enregistrée. La biométrie sera "
+                            "proposée sur un téléphone compatible.")
+        self.status.color = STATUS_OK
+        self.btn_enable.disabled = True
+        Clock.schedule_once(
+            lambda *_: setattr(self.manager, "current", "done"), 1.2)
+
+    def on_later(self, instance):
+        App.get_running_app().save_settings({"biometric": False})
+        self.manager.current = "done"
+
+
+class DoneScreen(Screen):
+    """Page 7 : configuration terminée."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        root = BoxLayout(orientation="vertical", padding=dp(28), spacing=dp(14))
+
+        root.add_widget(Label(size_hint=(1, 0.4)))
+        check = Label(text=icons.glyph("check-circle"),
+                      font_name=icons.FONT_NAME, font_size=sp(84),
+                      color=STATUS_OK, size_hint=(1, None),
+                      height=dp(110))
+        root.add_widget(check)
+
+        root.add_widget(create_label("Votre coffre est prêt !", 24, bold=True))
+        root.add_widget(create_label(
+            "Vous pouvez maintenant commencer à ajouter vos comptes "
+            "dans LARACRYPT.", 15, color_key="GREY"))
+
+        root.add_widget(Label(size_hint=(1, 0.6)))
+
+        btn = create_button("Accéder à mes comptes", accent=True,
+                            icon="chevron-right")
+        btn.bind(
+            on_release=lambda *_: App.get_running_app().enter_vault())
+        root.add_widget(btn)
+        self.add_widget(root)
 
 
 class LoginScreen(Screen):
@@ -379,7 +778,7 @@ class LoginScreen(Screen):
 
 
 # ----------------------------------------------------------------------
-# Module 2 — AuthenticatorVault : coffre des comptes, codes 30 s
+# Module 2 - AuthenticatorVault : coffre des comptes, codes 30 s
 # ----------------------------------------------------------------------
 
 class CountdownBar(BoxLayout):
@@ -440,16 +839,12 @@ class AccountCard(BoxLayout):
         service.size_hint_x = 1
         top.add_widget(service)
 
-        badge = create_label(ALGO_LABELS.get(account["algo"], account["algo"]), 12,
-                             color_key="GREY")
-        badge.size_hint = (None, 1)
-        badge.width = dp(110)
-        top.add_widget(badge)
+        top.add_widget(create_badge(account["algo"]))
 
         self.add_widget(top)
 
         self.lbl_code = Label(
-            text="— — —", font_size=sp(34), bold=True, color=colors["TEXT"],
+            text="• • •", font_size=sp(34), bold=True, color=accent_color(),
             size_hint=(1, None), height=dp(50),
         )
         self.add_widget(self.lbl_code)
@@ -477,7 +872,7 @@ class AccountCard(BoxLayout):
 
     def _copy_code(self):
         code = self.lbl_code.text.replace(" ", "")
-        if code and code not in ("— — —", "erreur"):
+        if code and code not in ("• • •", "erreur"):
             Clipboard.copy(code)
             self.lbl_meta.text = "Code copié dans le presse-papiers"
 
@@ -784,7 +1179,7 @@ class AddAccountScreen(Screen):
 
 
 # ----------------------------------------------------------------------
-# Module 3 — QRBridge : scanner / importer un QR d'enrôlement
+# Module 3 - QRBridge : scanner / importer un QR d'enrôlement
 # ----------------------------------------------------------------------
 
 class ScannerScreen(Screen):
@@ -918,7 +1313,7 @@ class ScannerScreen(Screen):
 
 
 # ----------------------------------------------------------------------
-# Module 4 — ServerVerifier : simulateur de service distant
+# Module 4 - ServerVerifier : simulateur de service distant
 # ----------------------------------------------------------------------
 
 class VerifierScreen(Screen):
@@ -1014,7 +1409,7 @@ class VerifierScreen(Screen):
 
     @staticmethod
     def _account_label(account):
-        return (f"{account['service']} ({account['identifiant'] or '—'})"
+        return (f"{account['service']} ({account['identifiant'] or '-'})"
                 f" · {ALGO_LABELS[account['algo']]}")
 
     def _selected_account(self):
@@ -1248,7 +1643,7 @@ class VerifierScreen(Screen):
 
 
 # ----------------------------------------------------------------------
-# Module 5 — BenchAlgorithms : comparaison des temps d'exécution
+# Module 5 - BenchAlgorithms : comparaison des temps d'exécution
 # ----------------------------------------------------------------------
 
 class BenchBar(BoxLayout):
@@ -1295,9 +1690,9 @@ class AlgorithmsScreen(Screen):
     """Comparaison mesurée des trois algorithmes cryptographiques."""
 
     ALGO_NOTES = {
-        "RSA": "Signature du compteur — référence actuelle.",
-        "ELGAMAL": "Signature à aléa déterministe — log. discret.",
-        "KNAPSACK": "Somme de sous-ensemble — cassé (1982), pédagogique.",
+        "RSA": "Signature du compteur - référence actuelle.",
+        "ELGAMAL": "Signature à aléa déterministe - log. discret.",
+        "KNAPSACK": "Somme de sous-ensemble, usage pédagogique.",
     }
 
     def __init__(self, **kwargs):
@@ -1408,7 +1803,7 @@ class AlgorithmsScreen(Screen):
                 width=dp(24))
             header.add_widget(glyph_label)
             name = create_label(
-                f"{ALGO_LABELS[algo]} — clés {row['keygen_ms']:.1f} ms",
+                f"{ALGO_LABELS[algo]} - clés {row['keygen_ms']:.1f} ms",
                 14, bold=True, halign="left")
             name.size_hint_x = 1
             header.add_widget(name)
@@ -1445,7 +1840,11 @@ class LARACRYPTApp(App):
 
         self.sm = ScreenManager()
         self.sm.add_widget(WelcomeScreen(name="welcome"))
+        self.sm.add_widget(FeaturesScreen(name="features"))
         self.sm.add_widget(RegisterScreen(name="register"))
+        self.sm.add_widget(PinScreen(name="pin"))
+        self.sm.add_widget(BiometricScreen(name="biometric"))
+        self.sm.add_widget(DoneScreen(name="done"))
         self.sm.add_widget(LoginScreen(name="login"))
         self.sm.add_widget(VaultScreen(name="vault"))
         self.sm.add_widget(AddAccountScreen(name="add_account"))
@@ -1493,7 +1892,11 @@ class LARACRYPTApp(App):
         self.sm.clear_widgets()
         self._apply_window_theme()
         self.sm.add_widget(WelcomeScreen(name="welcome"))
+        self.sm.add_widget(FeaturesScreen(name="features"))
         self.sm.add_widget(RegisterScreen(name="register"))
+        self.sm.add_widget(PinScreen(name="pin"))
+        self.sm.add_widget(BiometricScreen(name="biometric"))
+        self.sm.add_widget(DoneScreen(name="done"))
         self.sm.add_widget(LoginScreen(name="login"))
         self.sm.add_widget(VaultScreen(name="vault"))
         self.sm.add_widget(AddAccountScreen(name="add_account"))
